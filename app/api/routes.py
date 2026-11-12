@@ -15,8 +15,18 @@ from ..database.connection import get_supabase_client
 from ..validators.idx_financial_validator import IDXFinancialValidator
 from ..validators.sgx_reit_guard_validator import SgxReitGuardValidator
 from ..validators.sgx_agm_guard_validator import SgxAgmGuardValidator
+from ..validators.sgx_periodic_guard_validator import SgxPeriodicGuardValidator
 from ..notifications.email_helper import EmailHelper
 from app.auth import verify_bearer_token
+
+# Whole-table guards: not a single table, so the generic validate_table cannot run them
+GUARD_VALIDATORS = {
+    "sgx_reit_guard": SgxReitGuardValidator,
+    "sgx_periodic_guard": SgxPeriodicGuardValidator,
+}
+
+# TEMP: results still stored and shown in the UI, only the email is skipped
+NO_EMAIL_TABLES = {"sgx_filings"}
 
 # In-memory cache for GitHub Actions responses to avoid rate limiting
 _LOCAL_CACHE = {}
@@ -155,7 +165,7 @@ async def get_tables():
                 "name": "sgx_filings",
                 "description": "SGX filings data - Duplicate and data completeness validation",
                 "validation_type": "SGX Filings Validation",
-                "rules": "1. Duplicate checks on composite key (url, shareholder_name, transaction_date, shares_before, shares_after); 2. Missing transaction details check (number_of_stock, value, price_per_share)"
+                "rules": "1. Duplicate checks on composite key (source, holder_name, timestamp, interest_breakdown direct and deemed amount before and after); 2. Buy and sell transactions require price_per_share; 3. Missing price_per_share requires award, transfer, or inheritance tag"
             },
             {
                 "name": "sgx_companies",
@@ -174,9 +184,15 @@ async def get_tables():
                 "description": "Whole-table invariant checks for prod sgx_agm (enums, formats, LLM-output consistency, SIAS ordering, timestamps)",
                 "validation_type": "SGX AGM Guard",
                 "rules": "enums, format, consistency, sias, freshness -- see /api/validation/run/sgx-agm-guard"
+            },
+            {
+                "name": "sgx_periodic_guard",
+                "description": "Whole-table invariant checks for sgx_periodic_financial (SGX H1/H2 statements)",
+                "validation_type": "SGX Periodic Guard",
+                "rules": "keys, nulls, labels, tallies, halves, annual, jumps, coverage"
             }
         ]
-        
+
         # Get last validation times from database
         for table in all_tables:
             try:
@@ -361,6 +377,40 @@ async def run_single_sgx_reit_guard_group(group_name: str, _: None = Depends(ver
         print(f"❌ [API] Error running SGX REIT guard group '{group_name}': {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
+async def run_guard(guard_name: str) -> Dict[str, Any]:
+    """Run a whole-table guard, store the result and email on anomalies"""
+    print(f"🔍 [API] Running {guard_name}")
+
+    validator = GUARD_VALIDATORS[guard_name]()
+    result = await validator.validate()
+
+    print(f"✅ [API] {guard_name} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
+
+    try:
+        supabase = get_supabase_client()
+        storage_result = {
+            "table_name": guard_name,
+            "validation_timestamp": result.get("validation_timestamp"),
+            "status": result.get("status"),
+            "anomalies_count": result.get("anomalies_count", 0),
+            "total_rows": result.get("total_rows", 0),
+            "anomalies": json.dumps(result.get("anomalies", [])),
+            "validations_performed": result.get("validations_performed", [])
+        }
+        supabase.table("validation_results").insert(storage_result).execute()
+        print(f"💾 [API] {guard_name} results stored in database")
+    except Exception as db_error:
+        print(f"⚠️  [API] Failed to store {guard_name} results: {db_error}")
+
+    if result.get("anomalies_count", 0) > 0:
+        try:
+            email_helper = EmailHelper()
+            await email_helper.notify_validation_complete(guard_name, result, send_email=True)
+            print(f"📧 [API] Email notification sent for {guard_name} anomalies")
+        except Exception as email_error:
+            print(f"⚠️  [API] Failed to send email notification: {email_error}")
+
+    return result
 
 
 @validation_router.post("/run/sgx-agm-guard")
@@ -457,14 +507,18 @@ async def run_validation(
     try:
         print(f"🔍 [API] Running validation for table: {table_name}")
         print(f"📅 [API] Date filter - Start: {start_date}, End: {end_date}")
-        
+
+        # The UI's Run button sends guards here too; they check the whole table, so no date filter
+        if table_name in GUARD_VALIDATORS:
+            return await run_guard(table_name)
+
         validator = IDXFinancialValidator()
         result = await validator.validate_table(table_name, start_date=start_date, end_date=end_date)
         
         print(f"✅ [API] Validation completed for {table_name} - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
         
-        # Send email if anomalies detected
-        if result.get("anomalies_count", 0) > 0:
+        # Send email if anomalies detected, TEMP: not for NO_EMAIL_TABLES
+        if result.get("anomalies_count", 0) > 0 and table_name not in NO_EMAIL_TABLES:
             email_helper = EmailHelper()
             await email_helper.notify_validation_complete(table_name, result, send_email=True)
         
@@ -505,13 +559,19 @@ async def run_all_validations(
         for table in tables:
             try:
                 print(f"🔄 [API] Processing table: {table['name']}")
+
+                # A guard stores and emails its own result
+                if table["name"] in GUARD_VALIDATORS:
+                    results.append(await run_guard(table["name"]))
+                    continue
+
                 result = await validator.validate_table(table["name"], start_date=start_date, end_date=end_date)
                 results.append(result)
                 
                 print(f"✅ [API] Completed {table['name']} - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
                 
-                # Send email if anomalies detected
-                if result.get("anomalies_count", 0) > 0:
+                # Send email if anomalies detected, TEMP: not for NO_EMAIL_TABLES
+                if result.get("anomalies_count", 0) > 0 and table["name"] not in NO_EMAIL_TABLES:
                     email_helper = EmailHelper()
                     await email_helper.notify_validation_complete(table["name"], result, send_email=True)
                     
@@ -872,7 +932,7 @@ async def get_dashboard_stats():
             "idx_filings", "idx_stock_split", "idx_agm", "idx_news", "sgx_company_report", "sgx_manual_input", 
             "idx_company_profile", "idx_sector_reports",
             "idx_financial_sheets_annual", "idx_financial_sheets_quarterly", "sgx_filings", "rpc_functions",
-            "sgx_reit_guard", "sgx_agm_guard"
+            "sgx_reit_guard", "sgx_agm_guard", "sgx_periodic_guard"
         ]
         total_tables = len(all_tables)
         
@@ -1180,6 +1240,16 @@ async def get_table_validation_config(table_name: str):
                 "rules": {
                     "groups": ["enums", "format", "consistency", "sias", "freshness"],
                     "alert_condition": "any group check fails"
+                }
+            },
+            "sgx_periodic_guard": {
+                "table_name": table_name,
+                "validation_type": "SGX Periodic Guard",
+                "description": "Whole-table invariant checks for sgx_periodic_financial",
+                "rules": {
+                    "groups": ["keys", "nulls", "labels", "tallies", "halves", "annual", "jumps", "coverage"],
+                    "checks": "duplicate (symbol, date); empty symbol/date/period/financial_year/source_url; period not H1/H2; date not a month end; financial_year not following date and period; row before an H2 not an H1; total_asset != total_liabilities + total_equity beyond 1%; a whole income statement, balance sheet or cash flow empty; empty total_revenue/net_income/total_asset/total_equity; current + non-current != total beyond 1%; operating + investing + financing != net_cash_flow beyond 1%; negative total_revenue; H2 total_revenue outside 0.56-1.8x of H1; H1 + H2 vs sgx_financials_annual beyond 5%; total_revenue or total_asset 20x off the previous half; a half not stored; top 100 issuers with no row or no half in 300 days",
+                    "alert_condition": "every problem is flagged, any problem marks the run flagged"
                 }
             }
         }

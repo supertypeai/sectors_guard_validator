@@ -3351,64 +3351,139 @@ class IDXFinancialValidator(DataValidator):
             })
         return {"anomalies": anomalies}
     
-    async def _validate_sgx_filings(self, data: pd.DataFrame) -> Dict[str, any]:
+    async def _validate_sgx_filings(self, data: pd.DataFrame) -> Dict[str, Any]:
         """
         Validate SGX filings data
-        1. Check for duplicates based on composite key 
-        2. Check for missing transaction details 
+        1. Check for duplicates based on composite key: source, holder_name, date,
+           and the direct and deemed amounts before and after (interest_breakdown)
+        2. All buy and sell should have price per share
+        3. Price per share is null only where tags is award, or transfer or inheritance
         """
         anomalies = []
         
         try:
+            # 1. Detect duplicate filings using source, holder, date, and the direct
+            # and deemed amounts before and after (interest_breakdown)
+            duplicate_data = data.copy()
+            duplicate_data['timestamp_key'] = duplicate_data['timestamp'].astype(str).str[:10]
+
+            amount_columns = {
+                'direct_before': ('before', 'direct'),
+                'deemed_before': ('before', 'deemed'),
+                'direct_after': ('after', 'direct'),
+                'deemed_after': ('after', 'deemed'),
+            }
+
+            for column, (side, interest_type) in amount_columns.items():
+                duplicate_data[column] = duplicate_data['interest_breakdown'].apply(
+                    self._get_interest_amount, args=(side, interest_type)
+                )
+
             composite_cols = [
-                'url', 
-                'shareholder_name', 
-                'transaction_date', 
-                'shares_before', 
-                'shares_after'
+                'source',
+                'holder_name',
+                'timestamp_key',
+                *amount_columns,
             ]
-            
-            existing_keys = [col for col in composite_cols if col in data.columns]
-            
-            if existing_keys:
-                duplicates = data[data.duplicated(subset=existing_keys, keep=False)]
-                
-                if not duplicates.empty:
-                    for _, group in duplicates.groupby(existing_keys):
-                        first_row = group.iloc[0]
-                        
-                        duplicate_ids = group.get('id').tolist() if 'id' in group.columns else []
+            # Some forms leave direct blank, so null amounts are compared as values
+            # rather than dropping the row from the check
+            complete_key_data = duplicate_data.dropna(
+                subset=['source', 'holder_name', 'timestamp_key']
+            )
+            duplicates = complete_key_data[
+                complete_key_data.duplicated(subset=composite_cols, keep=False)
+            ]
 
-                        anomalies.append({
-                            "type": "duplicate_filing_record",
-                            "message": f"Duplicate filing detected for {first_row.get('shareholder_name')} on {first_row.get('transaction_date')}",
-                            "severity": "flagged",
-                            "duplicate_count": len(group),
-                            "duplicate_ids": duplicate_ids,  
-                            "key_details": {key: str(first_row.get(key)) for key in existing_keys}
-                        })
+            for _, group in duplicates.groupby(composite_cols, dropna=False):
+                first_row = group.iloc[0]
+                duplicate_ids = group['id'].tolist() if 'id' in group.columns else []
+                record_ids = ', '.join(str(record_id) for record_id in duplicate_ids)
 
-            if 'transaction_type' in data.columns: 
-                critical_fields = ['number_of_stock', 'value', 'price_per_share']
-                existing_critical = [col for col in critical_fields if col in data.columns]
+                anomalies.append({
+                    "type": "duplicate_filing_record",
+                    "message": (
+                        f"Duplicate filing detected for {first_row.get('holder_name')} "
+                        f"on {first_row.get('timestamp_key')} (IDs: {record_ids})"
+                    ),
+                    "severity": "flagged",
+                    "duplicate_count": len(group),
+                    "duplicate_ids": duplicate_ids,
+                    "key_details": {
+                        "source": str(first_row.get('source')),
+                        "holder_name": str(first_row.get('holder_name')),
+                        "timestamp": str(first_row.get('timestamp_key')),
+                        **{
+                            column: str(first_row.get(column))
+                            for column in amount_columns
+                        },
+                    },
+                })
 
-                if existing_critical:
-                    has_transaction = data['transaction_type'].notna() & (data['transaction_type'] != '')
-                    missing_details = data[existing_critical].isna().any(axis=1)
-                    problematic_rows = data[has_transaction & missing_details]
-                    
-                    for _, row in problematic_rows.iterrows():
-                        missing_cols = [col for col in existing_critical if pd.isna(row[col])]
-                        
-                        anomalies.append({
-                            "type": "missing_transaction_details",
-                            "message": f"Transaction type '{row.get('transaction_type')}' is present but details are missing: {', '.join(missing_cols)}",
-                            "severity": "flagged",
-                            "id": row.get('id'),  
-                            "symbol": row.get('symbol'),
-                            "transaction_date": row.get('transaction_date'),
-                            "url": row.get('url')
-                        })
+            # 2. Require price_per_share for buy and sell transactions.
+            transaction_types = data['transaction_type'].fillna('').astype(str).str.strip().str.lower()
+
+            if 'price_per_share' in data.columns:
+                # price_per_share is a list of {price, amount}, never null: no price
+                # is an empty list, or entries whose price is all null
+                missing_price = data['price_per_share'].apply(self._is_missing_price)
+
+            else:
+                missing_price = pd.Series(True, index=data.index)
+
+            missing_price_rows = data[missing_price]
+            missing_buy_or_sell_rows = data[
+                transaction_types.isin(['buy', 'sell']) & missing_price
+            ]
+
+            for _, row in missing_buy_or_sell_rows.iterrows():
+                anomalies.append({
+                    "type": "missing_price_per_share",
+                    "message": (
+                        f"{row.get('transaction_type')} transaction for {row.get('symbol')} "
+                        f"on {row.get('timestamp')} is missing price_per_share "
+                        f"(ID: {row.get('id')})"
+                    ),
+                    "severity": "flagged",
+                    "id": row.get('id'),
+                    "symbol": row.get('symbol'),
+                    "timestamp": row.get('timestamp'),
+                    "source": row.get('source'),
+                    "tags": row.get('tags'),
+                })
+
+            # 3. Allow missing price_per_share only for award, transfer, or inheritance tags.
+            allowed_null_price_tags = {'award', 'transfer', 'inheritance'}
+
+            for _, row in missing_price_rows.iterrows():
+                tags = row.get('tags')
+                normalized_tags = set()
+
+                if isinstance(tags, list):
+                    normalized_tags = {
+                        str(tag).strip().lower()
+                        for tag in tags
+                    }
+
+                elif isinstance(tags, str):
+                    normalized_tags = {tags.strip().lower()}
+
+                if normalized_tags & allowed_null_price_tags:
+                    continue
+
+                anomalies.append({
+                    "type": "missing_price_per_share_invalid_tag",
+                    "message": (
+                        f"Missing price_per_share for {row.get('symbol')} on "
+                        f"{row.get('timestamp')} is only allowed for award, transfer, "
+                        f"or inheritance tags (ID: {row.get('id')})"
+                    ),
+                    "severity": "flagged",
+                    "id": row.get('id'),
+                    "symbol": row.get('symbol'),
+                    "timestamp": row.get('timestamp'),
+                    "source": row.get('source'),
+                    "tags": row.get('tags'),
+                })
 
         except Exception as e:
             anomalies.append({
@@ -3416,8 +3491,37 @@ class IDXFinancialValidator(DataValidator):
                 "message": f"Error validating sgx filings data: {str(e)}",
                 "severity": "flagged"
             })
+
         return {"anomalies": anomalies}
-    
+
+    @staticmethod
+    def _get_interest_amount(interest_breakdown, side: str, interest_type: str):
+        # interest_breakdown[side][interest_type]["amount"], e.g. before -> direct
+        if not isinstance(interest_breakdown, dict):
+            return None
+
+        side_interest = interest_breakdown.get(side)
+
+        if not isinstance(side_interest, dict):
+            return None
+
+        interest = side_interest.get(interest_type)
+
+        if not isinstance(interest, dict):
+            return None
+
+        return interest.get('amount')
+
+    @staticmethod
+    def _is_missing_price(price_per_share) -> bool:
+        if not isinstance(price_per_share, list):
+            return True
+
+        return all(
+            not isinstance(entry, dict) or entry.get('price') is None
+            for entry in price_per_share
+        )
+
     async def _validate_sgx_companies(self, data: pd.DataFrame) -> Dict[str, Any]:
         anomalies = []
 
