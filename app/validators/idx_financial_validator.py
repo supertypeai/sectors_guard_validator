@@ -2253,6 +2253,7 @@ class IDXFinancialValidator(DataValidator):
 
                     anomalies.append({
                         "type": "holding_mismatch",
+                        "record_id": record_id,
                         "symbol": symbol,
                         "message": f"Holding mismatch for {symbol} (ID: {record_id}): holding_before {int(row['holding_before']):,} + net shares {net_shares:,} (from price_transaction) = expected holding_after {expected:,}, but recorded holding_after is {actual:,}",
                         "severity": "flagged"
@@ -2476,6 +2477,7 @@ class IDXFinancialValidator(DataValidator):
 
                         anomalies.append({
                             "type": "filing_price_discrepancy",
+                            "record_id": self._to_json_serializable(id),
                             "ticker": ticker,
                             "filing_date": filing_date_str,
                             "filing_timestamp": filing_timestamp_str,
@@ -2530,6 +2532,7 @@ class IDXFinancialValidator(DataValidator):
 
                 anomalies.append({
                     "type": "duplicate_transaction",
+                    "record_ids": sorted(self._to_json_serializable(i) for i in group['id']),
                     "symbol": symbol_display,
                     "message": f"Duplicate transaction detected for {symbol_display} on {' and '.join(date_id_labels)}: Same transaction_type, holder_name, holding_before, holding_after, and timestamp",
                     "severity": "flagged"
