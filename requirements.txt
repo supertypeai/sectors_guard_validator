@@ -5,7 +5,6 @@ gunicorn==21.2.0
 
 # Database and ORM
 supabase==2.0.3
-sqlalchemy==2.0.43
 psycopg2-binary
 
 # Data manipulation and validation
