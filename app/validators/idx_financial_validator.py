@@ -10,7 +10,10 @@ import pytz
 import json
 
 from .data_validator import DataValidator
+from ..core.calendar import TradingCalendar, is_stale
 from ..database.connection import get_supabase_client
+
+SGX_PRICE_LAG = 2
 
 class IDXFinancialValidator(DataValidator):
     """
@@ -258,18 +261,8 @@ class IDXFinancialValidator(DataValidator):
 
             jakarta_tz = pytz.timezone('Asia/Jakarta')
             today = pd.Timestamp(datetime.now(jakarta_tz).date())
-            # Special default window for completeness: target only the previous business day
-            if table_name == 'idx_daily_data_completeness' and not start_date and not end_date:
-                # If today is Monday (0), go back 3 days to Friday; otherwise go back 1 day
-                days = 3 if today.weekday() == 0 else 1
-                target = (today - timedelta(days=days))
-                start_date = target.isoformat()
-                end_date = start_date
-            # Broker completeness window: previous business day (reuses same today computation above)
-            if table_name == 'idx_broker_summary_daily_completeness' and not start_date and not end_date:
-                target = self._prev_business_day(today)
-                start_date = target.isoformat()
-                end_date = start_date
+            if table_name in ('idx_daily_data_completeness', 'idx_broker_summary_daily_completeness') and not start_date and not end_date:
+                start_date = end_date = self._prev_business_day(today).isoformat()
             if query_table == 'idx_daily_data' and not start_date and not end_date:
                 start_date = (today - timedelta(days=7)).isoformat()
                 end_date = (today - timedelta(days=1)).isoformat()
@@ -1715,12 +1708,11 @@ class IDXFinancialValidator(DataValidator):
                             "severity": "flagged"
                         })
                     else:
-                        yesterday = today_sg - timedelta(days=1)
-                        if latest_date != today_sg or latest_date != yesterday:
+                        if is_stale(latest_date, today_sg, TradingCalendar.for_market("SGX"), lag=SGX_PRICE_LAG):
                             anomalies.append({
                                 "type": "staleness",
                                 "metric": "close.latest_date",
-                                "message": f"Latest close date {latest_date} does not equal today's Singapore date {today_sg}",
+                                "message": f"Latest close date {latest_date} is more than {SGX_PRICE_LAG} SGX trading days before {today_sg}",
                                 "symbol": sym,
                                 "latest_close_date": latest_date.isoformat(),
                                 "today_sg": today_sg.isoformat(),
@@ -4442,11 +4434,9 @@ class IDXFinancialValidator(DataValidator):
 
     @staticmethod
     def _prev_business_day(today: pd.Timestamp | datetime) -> pd.Timestamp:
-        """Return previous business day from today (Mon→Fri, Tue–Fri→yesterday)."""
-        if isinstance(today, datetime):
-            today = pd.Timestamp(today)
-        days = 3 if today.weekday() == 0 else 1
-        return today - timedelta(days=days)
+        """Previous IDX trading day (weekends and exchange holidays skipped)."""
+        prev = TradingCalendar.for_market("IDX").previous_trading_day(pd.Timestamp(today).date())
+        return pd.Timestamp(prev)
 
     async def _validate_broker_summary_daily_completeness(self, data: pd.DataFrame) -> Dict[str, Any]:
         """Check previous business day data exists in idx_broker_summary_daily."""
