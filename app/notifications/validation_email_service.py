@@ -82,15 +82,16 @@ class ValidationEmailService:
             anomalies_count = validation_results.get('anomalies_count', 0)
             subject = f"Sectors Guard Alert: {table_name} - {anomalies_count} validation issues detected"
             
+            delivered = 0
             for recipient_email in recipient_emails:
                 success = await self._send_validation_email(recipient_email, table_name, validation_results, json_file_path)
+                self._log_alert_sent([recipient_email], subject, "sent" if success else "failed")
                 if success:
+                    delivered += 1
                     logger.info(f"Validation alert sent successfully to {recipient_email}")
                 else:
                     logger.error(f"Failed to send validation alert to {recipient_email}")
-            
-            self._log_alert_sent(recipient_emails, subject)
-            return True
+            return delivered > 0
             
         except Exception as e:
             logger.error(f"Error sending validation alert: {e}")
@@ -1160,13 +1161,13 @@ class ValidationEmailService:
             logger.warning(f"Cooldown check failed for {table_name}, sending anyway: {e}")
             return True
 
-    def _log_alert_sent(self, recipients: List[str], subject: str) -> None:
-        """Record a sent alert in email_logs for cooldown tracking."""
+    def _log_alert_sent(self, recipients: List[str], subject: str, status: str) -> None:
+        """Record an alert delivery attempt in email_logs; only 'sent' rows start the cooldown."""
         try:
             self.supabase.table("email_logs").insert({
                 "recipients": recipients,
                 "subject": subject,
-                "status": "sent",
+                "status": status,
             }).execute()
         except Exception as e:
             logger.warning(f"Failed to log sent alert: {e}")
