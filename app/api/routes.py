@@ -5,12 +5,12 @@ API routes for validation and dashboard endpoints
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import List, Dict, Any, Optional
 import time
-import json
 import os
 import asyncio
 import httpx
 from datetime import datetime, timedelta
 
+from ..core.persist import record_run, store_legacy_row
 from ..database.connection import get_supabase_client
 from ..validators.idx_financial_validator import IDXFinancialValidator
 from ..validators.sgx_reit_guard_validator import SgxReitGuardValidator
@@ -22,6 +22,7 @@ from app.auth import verify_bearer_token
 # Whole-table guards: not a single table, so the generic validate_table cannot run them
 GUARD_VALIDATORS = {
     "sgx_reit_guard": SgxReitGuardValidator,
+    "sgx_agm_guard": SgxAgmGuardValidator,
     "sgx_periodic_guard": SgxPeriodicGuardValidator,
 }
 
@@ -33,6 +34,24 @@ _LOCAL_CACHE = {}
 
 validation_router = APIRouter()
 dashboard_router = APIRouter()
+
+
+async def _store_and_alert(name: str, result: Dict[str, Any], email_as: Optional[str] = None, **overrides) -> None:
+    row = {**result, **overrides, "table_name": name}
+    try:
+        db = get_supabase_client()
+        try:
+            store_legacy_row(db, row)
+        finally:
+            record_run(db, row)
+    except Exception as db_error:
+        print(f"⚠️  [API] Failed to store {name} results: {db_error}")
+    if result.get("anomalies_count", 0) > 0:
+        try:
+            await EmailHelper().notify_validation_complete(email_as or name, result, send_email=True)
+        except Exception as email_error:
+            print(f"⚠️  [API] Failed to send email for {name}: {email_error}")
+
 
 @validation_router.get("/tables")
 async def get_tables(_: None = Depends(verify_bearer_token)):
@@ -219,32 +238,9 @@ async def run_rpc_validation(_: None = Depends(verify_bearer_token)):
         
         print(f"✅ [API] RPC validation completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
         
-        # Store results in database
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "rpc_functions",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_functions_checked", 16),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": ["rpc_function_validation"]
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] RPC validation results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store RPC validation results: {db_error}")
-        
-        # Send email if anomalies detected
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("rpc_functions", result, send_email=True)
-                print("📧 [API] Email notification sent for RPC anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-        
+        await _store_and_alert("rpc_functions", result,
+                               total_rows=result.get("total_functions_checked", 16),
+                               validations_performed=["rpc_function_validation"])
         return result
         
     except Exception as e:
@@ -262,32 +258,9 @@ async def run_single_rpc_validation(function_name: str, _: None = Depends(verify
         
         print(f"✅ [API] RPC '{function_name}' validation completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
         
-        # Store results in database
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"rpc_{function_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_functions_checked", 1),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": [f"rpc_{function_name}_validation"]
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] RPC '{function_name}' validation results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store RPC validation results: {db_error}")
-        
-        # Send email if anomalies detected
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("rpc_functions", result, send_email=True)
-                print("📧 [API] Email notification sent for RPC anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-        
+        await _store_and_alert(f"rpc_{function_name}", result, email_as="rpc_functions",
+                               total_rows=result.get("total_functions_checked", 1),
+                               validations_performed=[f"rpc_{function_name}_validation"])
         return result
         
     except Exception as e:
@@ -296,205 +269,42 @@ async def run_single_rpc_validation(function_name: str, _: None = Depends(verify
 
 @validation_router.post("/run/sgx-reit-guard")
 async def run_sgx_reit_guard(_: None = Depends(verify_bearer_token)):
-    """Run all whole-database invariant checks against prod sgx_reit_* tables"""
-    try:
-        print("🔍 [API] Running SGX REIT guard (all groups)")
-
-        validator = SgxReitGuardValidator()
-        result = await validator.validate()
-
-        print(f"✅ [API] SGX REIT guard completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "sgx_reit_guard",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] SGX REIT guard results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX REIT guard results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_reit_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX REIT guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX REIT guard: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_reit_guard")
 
 
 @validation_router.post("/run/sgx-reit-guard/{group_name}")
 async def run_single_sgx_reit_guard_group(group_name: str, _: None = Depends(verify_bearer_token)):
     """Run a single check group of the SGX REIT guard (e.g. scale, enums, sums, keys, nulls, tallies, coverage, segments)"""
-    try:
-        print(f"🔍 [API] Running SGX REIT guard group: {group_name}")
+    return await _guard_route("sgx_reit_guard", group_name)
 
-        validator = SgxReitGuardValidator()
-        result = await validator.validate(only=[group_name])
 
-        print(f"✅ [API] SGX REIT guard group '{group_name}' completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"sgx_reit_guard_{group_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] SGX REIT guard group '{group_name}' results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX REIT guard group results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_reit_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX REIT guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX REIT guard group '{group_name}': {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-async def run_guard(guard_name: str) -> Dict[str, Any]:
-    """Run a whole-table guard, store the result and email on anomalies"""
-    print(f"🔍 [API] Running {guard_name}")
-
+async def run_guard(guard_name: str, group: Optional[str] = None) -> Dict[str, Any]:
+    """Run a whole-table guard (or one of its groups), store the result and email on anomalies"""
     validator = GUARD_VALIDATORS[guard_name]()
-    result = await validator.validate()
-
-    print(f"✅ [API] {guard_name} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-    try:
-        supabase = get_supabase_client()
-        storage_result = {
-            "table_name": guard_name,
-            "validation_timestamp": result.get("validation_timestamp"),
-            "status": result.get("status"),
-            "anomalies_count": result.get("anomalies_count", 0),
-            "total_rows": result.get("total_rows", 0),
-            "anomalies": json.dumps(result.get("anomalies", [])),
-            "validations_performed": result.get("validations_performed", [])
-        }
-        supabase.table("validation_results").insert(storage_result).execute()
-        print(f"💾 [API] {guard_name} results stored in database")
-    except Exception as db_error:
-        print(f"⚠️  [API] Failed to store {guard_name} results: {db_error}")
-
-    if result.get("anomalies_count", 0) > 0:
-        try:
-            email_helper = EmailHelper()
-            await email_helper.notify_validation_complete(guard_name, result, send_email=True)
-            print(f"📧 [API] Email notification sent for {guard_name} anomalies")
-        except Exception as email_error:
-            print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
+    result = await (validator.validate(only=[group]) if group else validator.validate())
+    print(f"✅ [API] {guard_name} {group or ''} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
+    await _store_and_alert(f"{guard_name}_{group}" if group else guard_name, result, email_as=guard_name)
     return result
+
+
+async def _guard_route(guard_name: str, group: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        return await run_guard(guard_name, group)
+    except Exception as e:
+        print(f"❌ [API] Error running {guard_name} {group or ''}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @validation_router.post("/run/sgx-agm-guard")
 async def run_sgx_agm_guard(_: None = Depends(verify_bearer_token)):
     """Run all whole-table invariant checks against prod sgx_agm"""
-    try:
-        print("🔍 [API] Running SGX AGM guard (all groups)")
-
-        validator = SgxAgmGuardValidator()
-        result = await validator.validate()
-
-        print(f"✅ [API] SGX AGM guard completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "sgx_agm_guard",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] SGX AGM guard results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX AGM guard results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_agm_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX AGM guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX AGM guard: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_agm_guard")
 
 
 @validation_router.post("/run/sgx-agm-guard/{group_name}")
 async def run_single_sgx_agm_guard_group(group_name: str, _: None = Depends(verify_bearer_token)):
     """Run a single check group of the SGX AGM guard (e.g. enums, format, consistency, sias, freshness)"""
-    try:
-        print(f"🔍 [API] Running SGX AGM guard group: {group_name}")
-
-        validator = SgxAgmGuardValidator()
-        result = await validator.validate(only=[group_name])
-
-        print(f"✅ [API] SGX AGM guard group '{group_name}' completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"sgx_agm_guard_{group_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] SGX AGM guard group '{group_name}' results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX AGM guard group results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_agm_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX AGM guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX AGM guard group '{group_name}': {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_agm_guard", group_name)
 
 @validation_router.post("/run/{table_name}")
 async def run_validation(

@@ -9,10 +9,10 @@ def run(monkeypatch):
     v = IDXFinancialValidator()
     stored = []
 
-    async def fake_store(results):
+    async def fake_persist(results, all_anomalies=None):
         stored.append(dict(results))
 
-    monkeypatch.setattr(v, "_store_validation_results", fake_store)
+    monkeypatch.setattr(v, "_persist", fake_persist)
     monkeypatch.setattr(v, "_create_validation_json_file", lambda r: None)
 
     async def go(table, df=None, exc=None):

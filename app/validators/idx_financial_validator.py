@@ -12,6 +12,7 @@ import json
 from .data_validator import DataValidator
 from ..checks.financial_identities import FCF_COLS, fcf_identity_violations
 from ..core.calendar import TradingCalendar, is_stale
+from ..core.persist import record_run
 from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
 
@@ -239,8 +240,7 @@ class IDXFinancialValidator(DataValidator):
             if results["anomalies_count"] > 0:
                 results["status"] = "flagged"
             
-            # Store results (only flagged)
-            await self._store_validation_results(results)
+            await self._persist(results, all_anomalies)
             
             # Return all anomalies for API response
             results["anomalies"] = all_anomalies
@@ -267,10 +267,15 @@ class IDXFinancialValidator(DataValidator):
                 "validation_timestamp": datetime.now(timezone.utc).isoformat(),
             }
             try:
-                await self._store_validation_results(err)
+                await self._persist(err)
             except Exception as store_err:
                 print(f"❌ [Validator] Could not store error result for {table_name}: {store_err}")
             return err
+
+    async def _persist(self, results: Dict[str, Any], all_anomalies: Optional[list] = None) -> None:
+        await self._store_validation_results(results)
+        record_run(self.supabase, {**results, "anomalies": results.get("anomalies", []) if all_anomalies is None else all_anomalies})
+
     async def _fetch_table_data_with_filter(self, table_name: str, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Tuple[pd.DataFrame, Optional[str], Optional[str]]:
         """Fetch data from Supabase table with optional date filtering and SGX top 50 filtering"""
         try:
