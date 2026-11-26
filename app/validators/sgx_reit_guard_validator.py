@@ -1,11 +1,9 @@
 """Whole-database invariant guard for prod sgx_reit_* tables, via Supabase REST."""
 
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
 
-from ..database.connection import get_supabase_client
-
-FAIL, WARN = "FAIL", "WARN"
+from ..core.severity import FAIL, WARN
+from .group_guard import GroupGuard
 
 PROPERTY_CATEGORY = {"Industrial & Logistics", "Office", "Retail", "Data Centers",
                       "Specialized", "Diversified (Commercial)"}
@@ -34,33 +32,8 @@ NOT_PCT = [
 ]
 
 
-class SgxReitGuardValidator:
-    """Read-only. Runs no writes against Supabase -- select/count only."""
-
-    def __init__(self):
-        self.supabase = get_supabase_client()
-        self.findings: List[Dict[str, Any]] = []
-        self.passes: List[Dict[str, Any]] = []
-
-    def _add(self, severity: str, group: str, check: str, message: str):
-        self.findings.append({"severity": severity, "group": group, "check": check, "message": message})
-
-    def _ok(self, group: str, check: str, note: str = ""):
-        self.passes.append({"group": group, "check": check, "note": note})
-
-    def _fetch_all(self, table: str, columns: str = "*") -> List[Dict[str, Any]]:
-        """Paginate through a table in pages of 1000 (Supabase REST's default page cap)."""
-        rows: List[Dict[str, Any]] = []
-        offset = 0
-        page_size = 1000
-        while True:
-            resp = self.supabase.table(table).select(columns).range(offset, offset + page_size - 1).execute()
-            page = resp.data or []
-            rows.extend(page)
-            if len(page) < page_size:
-                break
-            offset += page_size
-        return rows
+class SgxReitGuardValidator(GroupGuard):
+    TABLE_NAME = "sgx_reit_guard"
 
     def check_scale(self):
         g = "scale"
@@ -342,42 +315,3 @@ class SgxReitGuardValidator:
         "coverage": check_coverage,
         "segments": check_segments,
     }
-
-    async def validate(self, only: Optional[List[str]] = None) -> Dict[str, Any]:
-        selected = only if only else list(self.GROUPS.keys())
-        unknown = [g for g in selected if g not in self.GROUPS]
-        if unknown:
-            return {
-                "table_name": "sgx_reit_guard",
-                "status": "error",
-                "error": f"unknown group(s): {unknown}. Known: {list(self.GROUPS)}",
-                "validation_timestamp": datetime.utcnow().isoformat(),
-            }
-
-        self.findings = []
-        self.passes = []
-        for name in selected:
-            try:
-                self.GROUPS[name](self)
-            except Exception as exc:
-                self._add(FAIL, name, "check crashed", f"{type(exc).__name__}: {exc}")
-
-        anomalies = [
-            {
-                "type": f"{f['group']}.{f['check']}",
-                "message": f["message"],
-                "severity": "flagged" if f["severity"] == FAIL else "info",
-            }
-            for f in self.findings
-        ]
-
-        return {
-            "table_name": "sgx_reit_guard",
-            "validation_timestamp": datetime.utcnow().isoformat(),
-            "groups_checked": selected,
-            "total_rows": len(self.passes) + len(self.findings),
-            "anomalies_count": len(anomalies),
-            "anomalies": anomalies,
-            "status": "flagged" if any(f["severity"] == FAIL for f in self.findings) else "success",
-            "validations_performed": selected,
-        }

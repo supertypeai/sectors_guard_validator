@@ -12,6 +12,7 @@ import json
 from .data_validator import DataValidator
 from ..checks.financial_identities import FCF_COLS, fcf_identity_violations
 from ..core.calendar import TradingCalendar, is_stale
+from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
 
 SGX_PRICE_LAG = 2
@@ -1923,7 +1924,7 @@ class IDXFinancialValidator(DataValidator):
                             "symbol": symbol,
                             "year": int(year),
                             "yield_change": float(change),
-                            "message": f"symbol {symbol} year {year}: Yield change {change*100:.2f}% >= 20%",
+                            "message": f"symbol {symbol} year {year}: Yield change {change*100:.2f}% >= 10%",
                             "severity": "info"
                         })
         except Exception as e:
@@ -4439,7 +4440,7 @@ class IDXFinancialValidator(DataValidator):
             "total_functions_checked": total_checked,
             "anomalies_count": len(anomalies),
             "anomalies": anomalies,
-            "status": "error" if any(a.get("severity") == "error" for a in anomalies) else "success"
+            "status": "flagged" if any(from_legacy(a.get("severity")) == FAIL for a in anomalies) else "success"
         }
 
     @staticmethod
