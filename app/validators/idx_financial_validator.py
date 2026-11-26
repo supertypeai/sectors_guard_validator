@@ -1,7 +1,7 @@
 ﻿import pandas as pd
 import numpy as np
 from typing import Dict, List, Any, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
@@ -15,6 +15,15 @@ from ..core.calendar import TradingCalendar, is_stale
 from ..database.connection import get_supabase_client
 
 SGX_PRICE_LAG = 2
+EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
+
+
+class FetchError(RuntimeError):
+    pass
+
+
+class NoDataError(RuntimeError):
+    pass
 
 class IDXFinancialValidator(DataValidator):
     """
@@ -151,11 +160,13 @@ class IDXFinancialValidator(DataValidator):
         try:
             # Get table data with date filtering. Helper returns the applied start/end (may be defaulted)
             data, applied_start, applied_end = await self._fetch_table_data_with_filter(table_name, start_date, end_date)
+            if data.empty and table_name not in EMPTY_OK_TABLES:
+                raise NoDataError(f"0 rows fetched for {table_name} in window {applied_start}..{applied_end}")
 
             # Run IDX-specific validation
             results = {
                 "table_name": table_name,
-                "validation_timestamp": datetime.now().isoformat(),
+                "validation_timestamp": datetime.now(timezone.utc).isoformat(),
                 "total_rows": len(data),
                 "anomalies_count": 0,
                 "anomalies": [],
@@ -240,12 +251,25 @@ class IDXFinancialValidator(DataValidator):
             
             return results
         except Exception as e:
-            return {
+            err = {
                 "table_name": table_name,
                 "status": "error",
                 "error": str(e),
-                "validation_timestamp": datetime.now().isoformat()
+                "total_rows": 0,
+                "anomalies_count": 1,
+                "anomalies": [{
+                    "type": "no_data" if isinstance(e, NoDataError) else "validation_error",
+                    "message": str(e),
+                    "severity": "flagged",
+                }],
+                "validations_performed": [],
+                "validation_timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            try:
+                await self._store_validation_results(err)
+            except Exception as store_err:
+                print(f"❌ [Validator] Could not store error result for {table_name}: {store_err}")
+            return err
     async def _fetch_table_data_with_filter(self, table_name: str, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Tuple[pd.DataFrame, Optional[str], Optional[str]]:
         """Fetch data from Supabase table with optional date filtering and SGX top 50 filtering"""
         try:
@@ -311,8 +335,7 @@ class IDXFinancialValidator(DataValidator):
                         resp = q.execute()
                         return getattr(resp, 'data', None) or []
                     except Exception as err:
-                        print(f"⚠️  [Validator] Failed idx_agm query on {date_col}: {err}")
-                        return []
+                        raise FetchError(f"idx_agm.{date_col}: {err}") from err
 
                 rec_rows = _fetch_agm_by_date_column('recording_date')
                 agm_rows = _fetch_agm_by_date_column('agm_date')
@@ -363,8 +386,7 @@ class IDXFinancialValidator(DataValidator):
                     raw_data = getattr(response, 'data', None)
                     # print(f"🧪 [Validator] Raw response type={type(raw_data)} length={len(raw_data) if raw_data is not None else 'None'}")
                 except Exception as err:
-                    print(f"❌ [Validator] Supabase query error for {query_table} (alias of {table_name}): {err}")
-                    raw_data = None
+                    raise FetchError(f"{query_table}: {err}") from err
                 df = pd.DataFrame(raw_data) if raw_data else pd.DataFrame()
 
             # Client-side top 50 by market cap only
@@ -480,9 +502,10 @@ class IDXFinancialValidator(DataValidator):
             
             # Return DataFrame and the applied start/end so caller can reflect actual filter used
             return df, start_date, end_date
+        except FetchError:
+            raise
         except Exception as e:
-            # Return empty DataFrame if table doesn't exist or error occurs
-            return pd.DataFrame(), start_date, end_date
+            raise FetchError(f"{table_name}: {e}") from e
     
     def _tolerance(self, base: pd.Series, rel: float, abs_tol: float) -> pd.Series:
         """Return tolerance per-row combining relative & absolute materiality."""
