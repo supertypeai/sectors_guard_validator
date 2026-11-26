@@ -251,7 +251,8 @@ class IDXFinancialValidator(DataValidator):
             # Alias mapping: some validator entries are logical/pseudo tables mapped to a real table
             alias_map = {
                 'idx_daily_data_completeness': 'idx_daily_data',
-                'idx_broker_summary_daily_completeness': 'idx_broker_summary_daily'
+                'idx_broker_summary_daily_completeness': 'idx_broker_summary_daily',
+                'idx_sector_reports': 'idx_sector_report',
             }
             query_table = alias_map.get(table_name, table_name)
 
