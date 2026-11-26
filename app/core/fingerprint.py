@@ -7,7 +7,7 @@ import pandas as pd
 
 from .severity import from_legacy
 
-KEY_FIELDS = ("symbol", "ticker", "record_id", "record_ids", "rpc_function", "function_name", "field",
+KEY_FIELDS = ("symbol", "ticker", "record_id", "older_record_id", "record_ids", "rpc_function", "function_name", "field",
               "columns", "id", "sector", "sub_sector", "metric_key")
 PERIOD_FIELDS = ("date", "year", "financial_year", "ex_date", "payment_date", "filing_date",
                  "transaction_date", "timestamp", "actual_date", "first_split_date",
@@ -20,6 +20,12 @@ def _sha(text: str, n: int) -> str:
 
 def fingerprint(target: str, check: str, key: dict, period: str | None) -> str:
     return _sha("|".join([target, check, json.dumps(key, sort_keys=True, default=str), period or ""]), 20)
+
+
+def _present(value) -> bool:
+    if isinstance(value, (list, tuple, dict)):
+        return bool(value)
+    return value is not None and value != "" and not pd.isna(value)
 
 
 def _period(value) -> str:
@@ -35,8 +41,8 @@ def to_finding(target: str, anomaly: dict) -> dict:
     check = anomaly.get("type", "unknown")
     if anomaly.get("metric"):
         check = f"{check}.{anomaly['metric']}"
-    key = {k: anomaly[k] for k in KEY_FIELDS if anomaly.get(k) not in (None, "")}
-    pf = next((f for f in PERIOD_FIELDS if anomaly.get(f) not in (None, "")), None)
+    key = json.loads(json.dumps({k: anomaly[k] for k in KEY_FIELDS if _present(anomaly.get(k))}, default=str))
+    pf = next((f for f in PERIOD_FIELDS if _present(anomaly.get(f))), None)
     period = _period(anomaly[pf]) if pf else None
     if pf and pf not in ("date", "year", "period"):
         key["period_field"] = pf
