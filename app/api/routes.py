@@ -35,7 +35,7 @@ validation_router = APIRouter()
 dashboard_router = APIRouter()
 
 @validation_router.get("/tables")
-async def get_tables():
+async def get_tables(_: None = Depends(verify_bearer_token)):
     """Get list of available tables for validation"""
     try:
         supabase = get_supabase_client()
@@ -1020,7 +1020,7 @@ async def get_validation_trends():
         return trends
 
 @validation_router.get("/config/{table_name}")
-async def get_table_validation_config(table_name: str):
+async def get_table_validation_config(table_name: str, _: None = Depends(verify_bearer_token)):
     """Get validation configuration for a specific table"""
     try:
         supabase = get_supabase_client()
@@ -1264,11 +1264,9 @@ async def get_table_validation_config(table_name: str):
 
 
 @validation_router.post("/config/{table_name}")
-async def save_table_validation_config(table_name: str, payload: Dict[str, Any]):
+async def save_table_validation_config(table_name: str, payload: Dict[str, Any], _: None = Depends(verify_bearer_token)):
     """Save or update validation configuration for a specific table"""
     try:
-        _ = verify_bearer_token  # satisfy linters if unused in annotations
-        _  # no-op
         supabase = get_supabase_client()
         print(f"💾 [API] Saving validation config for {table_name}")
         # Normalize incoming payload

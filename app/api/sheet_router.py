@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Request, Header, HTTPException, status
+from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, Response
 import os
 from pathlib import Path
@@ -149,27 +149,11 @@ async def ensure_sheet_cache_on_start() -> None:
         print(f"[startup] ensure_sheet_cache_on_start error: {outer}")
 
 
-def _check_auth(authorization: Optional[str]) -> None:
-    expected = os.getenv("BACKEND_API_TOKEN")
-    if not expected:
-        return
-    if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing or invalid Authorization header")
-    parts = authorization.split(None, 1)
-    if len(parts) != 2 or not parts[1].strip():
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing or invalid Authorization header")
-    token = parts[1].strip()
-    if token != expected:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid trigger token")
-
-
 @router.post("/internal/fetch-sheet")
-async def trigger_fetch(request: Request, authorization: Optional[str] = Header(None)):
-    """Trigger a fetch for a named sheet. Body: { sheet?: string, csv_url?: string, mode?: "force" }.
-    Default sheet is "workflows" for backward compat with the existing fetch-sheet.yml workflow.
+async def trigger_fetch(request: Request):
+    """Trigger a fetch for a named sheet. Body: { sheet?: string, mode?: "force" }.
+    The CSV URL always comes from the backend environment.
     """
-    _check_auth(authorization)
-
     try:
         body = await request.json()
         if not isinstance(body, dict):
@@ -180,7 +164,7 @@ async def trigger_fetch(request: Request, authorization: Optional[str] = Header(
     sheet_name = (body.get("sheet") or "workflows").strip().lower()
     cfg = _resolve_sheet(sheet_name)
 
-    csv_url = (body.get("csv_url") or os.getenv(cfg["env_var"]) or "").strip()
+    csv_url = (os.getenv(cfg["env_var"]) or "").strip()
     mode = (body.get("mode") or "").strip().lower()
 
     if not csv_url:
