@@ -44,6 +44,12 @@ on:
     - cron: '30 4 * * *'
     # SGX periodic guard - Weekly every Monday at 6:30 AM UTC, after the 1 AM UTC periodic update
     - cron: '30 6 * * 1'
+    # Quarterly financial sheets - Monthly on the 20th at 3 AM UTC
+    - cron: '0 3 20 * *'
+    # Annual financial sheets - Apr, May, Jun on the 20th at 2 AM UTC
+    - cron: '0 2 20 4,5,6 *'
+    # RPC functions - Weekly every Wednesday at 6:15 AM UTC
+    - cron: '15 6 * * 3'
 
   workflow_dispatch:
     inputs:
@@ -54,27 +60,30 @@ on:
         type: choice
         options:
           - 'all'
-          - 'annual'
-          - 'quarterly' 
-          - 'daily'
-          - 'dividend'
-          - 'upcoming_dividend'
-          - 'alltime'
-          - 'filings'
-          - 'stocksplit'
-          - 'agm'
-          - 'daily_completeness'
-          - 'index_daily'
-          - 'news'
+          - 'idx_combine_financials_annual'
+          - 'idx_combine_financials_quarterly'
+          - 'idx_financial_sheets_annual'
+          - 'idx_financial_sheets_quarterly'
+          - 'idx_daily_data'
+          - 'idx_daily_data_completeness'
+          - 'idx_broker_summary_daily_completeness'
+          - 'index_daily_data'
+          - 'idx_dividend'
+          - 'idx_upcoming_dividend'
+          - 'idx_all_time_price'
+          - 'idx_filings'
+          - 'idx_stock_split'
+          - 'idx_agm'
+          - 'idx_news'
+          - 'idx_company_profile'
           - 'sgx_company_report'
           - 'sgx_manual_input'
-          - 'company_profile'
           - 'sgx_filings'
           - 'sgx_companies'
-          - 'broker_summary_daily_completeness'
-          - 'sgx_reit_guard'
-          - 'sgx_agm_guard'
+          - 'sgx-reit-guard'
+          - 'sgx-agm-guard'
           - 'sgx_periodic_guard'
+          - 'rpc-functions'
 
 env:
   PYTHON_VERSION: '3.11'
@@ -86,210 +95,32 @@ jobs:
       validation_tables: ${{ steps.determine.outputs.validation_tables }}
       
     steps:
+    - uses: actions/checkout@v4
+
     - name: Determine which validations to run
       id: determine
+      env:
+        EVENT: ${{ github.event_name }}
+        SCHEDULE: ${{ github.event.schedule }}
+        CHOICE: ${{ github.event.inputs.validation_type }}
       run: |
-        # Get current date info
-        month=$(date +%m)
-        day=$(date +%d)
-        weekday=$(date +%u)  # 1=Monday, 7=Sunday
-        validation_tables=""
-        
-        echo "Debug: Event name = ${{ github.event_name }}"
-        echo "Debug: Month = $month, Day = $day, Weekday = $weekday"
-        
-        # Manual trigger
-        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-          case "${{ github.event.inputs.validation_type }}" in
-            "annual")
-              validation_tables=idx_combine_financials_annual
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "quarterly")
-              validation_tables=idx_combine_financials_quarterly
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "daily")
-              validation_tables=idx_daily_data
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "daily_completeness")
-              validation_tables=idx_daily_data_completeness
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "index_daily")
-              validation_tables=index_daily_data
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "dividend")
-              validation_tables=idx_dividend
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "upcoming_dividend")
-              validation_tables=idx_upcoming_dividend
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "alltime")
-              validation_tables=idx_all_time_price
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "filings")
-              validation_tables=idx_filings
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "stocksplit")
-              validation_tables=idx_stock_split
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "agm")
-              validation_tables=idx_agm
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "news")
-              validation_tables=idx_news
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_company_report")
-              validation_tables=sgx_company_report
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_manual_input")
-              validation_tables=sgx_manual_input
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "company_profile")
-              validation_tables=idx_company_profile
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_filings")
-              validation_tables=sgx_filings
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_companies")
-              validation_tables=sgx_companies
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_reit_guard")
-              validation_tables=sgx-reit-guard
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_agm_guard")
-              validation_tables=sgx-agm-guard
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "sgx_periodic_guard")
-              validation_tables=sgx_periodic_guard
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-            "all")
-              validation_tables=idx_combine_financials_annual,idx_combine_financials_quarterly,idx_daily_data,idx_daily_data_completeness,index_daily_data,idx_dividend,idx_upcoming_dividend,idx_all_time_price,idx_filings,idx_stock_split,idx_agm,idx_news,sgx_company_report,sgx_manual_input,idx_company_profile,sgx_filings,sgx_companies,sgx-reit-guard,sgx-agm-guard,sgx_periodic_guard
-              echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
-              ;;
-          esac
+        if [ "$EVENT" = "workflow_dispatch" ] && [ "$CHOICE" != "all" ]; then
+          validation_tables="$CHOICE"
+        elif [ "$EVENT" = "workflow_dispatch" ]; then
+          validation_tables=$(jq -r '[.[] | split(",")[]] | unique | join(",")' config/schedules.json)
         else
-          # Scheduled trigger - determine based on cron schedule
-          
-          # Daily completeness - runs daily at 12 AM UTC
-          if [ "${{ github.event.schedule }}" = "0 0 * * *" ]; then
-            validation_tables=idx_daily_data_completeness
-            
-          # Annual financials - 3x a year (Mar, Apr, Jun) on 16th at 2 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 2 16 3,4,6 *" ]; then
-            validation_tables=idx_combine_financials_annual
-            
-          # Quarterly financials - Monthly on 1st at 3 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 3 1 * *" ]; then
-            validation_tables=idx_combine_financials_quarterly
-
-          # AGM validation - Every Monday at 10 AM UTC+7 (3 AM UTC)
-          elif [ "${{ github.event.schedule }}" = "0 3 * * 1" ]; then
-            validation_tables=idx_agm
-            
-          # Daily data - Weekly every Monday at 1 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 1 * * 1" ]; then
-            validation_tables=idx_daily_data
-            
-          # Dividend - Monthly on 1st at 4 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 4 1 * *" ]; then
-            validation_tables=idx_dividend
-
-          # Upcoming dividend - Monthly on 1st at 4:30 AM UTC
-          elif [ "${{ github.event.schedule }}" = "30 4 1 * *" ]; then
-            validation_tables=idx_upcoming_dividend
-            
-          # All-time price - Daily at 5 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 5 * * *" ]; then
-            validation_tables=idx_all_time_price
-            
-          # Filings - Daily at 9:15 AM UTC
-          elif [ "${{ github.event.schedule }}" = "15 9 * * *" ]; then
-            validation_tables=idx_filings
-            
-          # Stock split - Monthly on 1st at 7 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 7 1 * *" ]; then
-            validation_tables=idx_stock_split
-            
-          # SGX company report - Monthly on 16th at 7 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 7 16 * *" ]; then
-            validation_tables=sgx_company_report
-            
-          # Index daily data - Monthly on 1st at 8 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 8 1 * *" ]; then
-            validation_tables=index_daily_data
-            
-          # News - Monthly on 1st at 9 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 9 1 * *" ]; then
-            validation_tables=idx_news
-            
-          # SGX manual input - Every 6 months (Jan & Jul) on 1st at 10 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 10 1 1,7 *" ]; then
-            validation_tables=sgx_manual_input
-            
-          # Company profile - Monthly on 29th at 11 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 11 29 * *" ]; then
-            validation_tables=idx_company_profile
-            
-          # SGX Filings - Weekdays (Mon-Fri) at 6 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 6 * * 1-5" ]; then
-            validation_tables=sgx_filings
-
-          # SGX Companies - Weekly every Monday at 2 AM UTC
-          elif [ "${{ github.event.schedule }}" = "0 2 * * 1" ]; then
-            validation_tables=sgx_companies
-
-          # Broker summary completeness - Weekdays at 09:00 WIB (02:00 UTC)
-          elif [ "${{ github.event.schedule }}" = "0 2 * * 1-5" ]; then
-            validation_tables=idx_broker_summary_daily_completeness
-
-          # SGX REIT guard - Weekly every Monday at 5:30 AM UTC
-          elif [ "${{ github.event.schedule }}" = "30 5 * * 1" ]; then
-            validation_tables=sgx-reit-guard
-
-          # SGX AGM guard - Daily at 11:30 WIB (4:30 AM UTC)
-          elif [ "${{ github.event.schedule }}" = "30 4 * * *" ]; then
-            validation_tables=sgx-agm-guard
-          # SGX periodic guard - Weekly every Monday at 6:30 AM UTC
-          elif [ "${{ github.event.schedule }}" = "30 6 * * 1" ]; then
-            validation_tables=sgx_periodic_guard
-
-          fi
-          
-          echo "Debug: Schedule = ${{ github.event.schedule }}"
-          echo "Debug: Determined tables = $validation_tables"
+          validation_tables=$(jq -r --arg c "$SCHEDULE" '.[$c] // empty' config/schedules.json)
         fi
-        
-        # Set output - either determined tables or 'none' as fallback
         if [ -z "$validation_tables" ]; then
-          validation_tables=none
+          echo "::error::No targets mapped for schedule '$SCHEDULE' in config/schedules.json"
+          exit 1
         fi
-        
-        echo "validation_tables=$validation_tables" >> $GITHUB_OUTPUT
+        echo "validation_tables=$validation_tables" >> "$GITHUB_OUTPUT"
         echo "Final output: validation_tables=$validation_tables"
 
   data-validation:
     needs: determine-validation-type
     runs-on: ubuntu-latest
-    if: needs.determine-validation-type.outputs.validation_tables != 'none'
     
     steps:
     - name: Checkout repository
