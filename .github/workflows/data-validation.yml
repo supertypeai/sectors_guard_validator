@@ -428,7 +428,21 @@ jobs:
         retention-days: 30
         if-no-files-found: warn
 
-    - name: Notify on failure
-      if: failure()
+  notify-failure:
+    needs: [determine-validation-type, data-validation]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Post failure alert
+      env:
+        ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        WHAT: ${{ needs.determine-validation-type.outputs.validation_tables || github.event.schedule }}
       run: |
-        echo "::error::Data validation workflow failed. Please check the logs and investigate."
+        echo "::error::Data validation workflow failed: $RUN_URL"
+        if [ -z "$ALERT_WEBHOOK_URL" ]; then
+          echo "::error::ALERT_WEBHOOK_URL secret not set; nobody was notified"
+          exit 1
+        fi
+        payload=$(jq -n --arg t "Sectors Guard run FAILED for [$WHAT]: $RUN_URL" '{text: $t}')
+        curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' -d "$payload" "$ALERT_WEBHOOK_URL"
