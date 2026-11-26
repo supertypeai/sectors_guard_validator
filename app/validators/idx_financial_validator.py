@@ -2356,16 +2356,58 @@ class IDXFinancialValidator(DataValidator):
                         if market_low <= reported_price <= market_high:
                             continue
 
-                        unit_price_candidate = reported_price / amount_transacted
+                        # Same order as the pipeline's price validation: divide by the filed
+                        # share count first, then by the holdings change. Some filers shift the
+                        # row so the price sits in the share column, and then only the holdings
+                        # change is the real share count. That only holds for a one-row filing.
+                        divisors = [amount_transacted]
 
-                        if (
-                            unit_price_candidate != unit_price_candidate.to_integral_value()
-                            or not market_low <= unit_price_candidate <= market_high
-                        ):
+                        if len(transactions) == 1:
+                            try:
+                                holdings_change = abs(
+                                    Decimal(str(filing.get('holding_after')))
+                                    - Decimal(str(filing.get('holding_before')))
+                                )
+                            except (InvalidOperation, ValueError):
+                                holdings_change = None
+
+                            if (
+                                holdings_change is not None
+                                and holdings_change.is_finite()
+                                and holdings_change > 0
+                                and holdings_change != amount_transacted
+                            ):
+                                divisors.append(holdings_change)
+
+                        divisor = next(
+                            (
+                                candidate_divisor
+                                for candidate_divisor in divisors
+                                if market_low <= reported_price / candidate_divisor <= market_high
+                            ),
+                            None,
+                        )
+
+                        if divisor is None:
                             continue
+
+                        unit_price_candidate = reported_price / divisor
+                        share_count_is_wrong = divisor != amount_transacted
 
                         record_id = self._to_json_serializable(filing.get('id'))
                         price_correction_candidate_record_ids.add(record_id)
+
+                        if share_count_is_wrong:
+                            message = (
+                                f"Transaction price {reported_price:,.2f} for {symbol} on {transaction_date} "
+                                f"may be a total transaction value and the share count {amount_transacted:,.0f} may be wrong: "
+                                f"dividing by the holdings change {divisor:,.0f} gives in-range unit price {unit_price_candidate:,.2f} (ID: {record_id})"
+                            )
+                        else:
+                            message = (
+                                f"Transaction price {reported_price:,.2f} for {symbol} on {transaction_date} "
+                                f"may be a total transaction value: dividing by {amount_transacted:,.0f} gives in-range unit price {unit_price_candidate:,.2f} (ID: {record_id})"
+                            )
 
                         anomalies.append({
                             "type": "transaction_price_correction_candidate",
@@ -2375,12 +2417,10 @@ class IDXFinancialValidator(DataValidator):
                             "reported_price": float(reported_price),
                             "amount_transacted": float(amount_transacted),
                             "unit_price_candidate": float(unit_price_candidate),
+                            "share_count_candidate": float(divisor) if share_count_is_wrong else None,
                             "market_low": float(market_low),
                             "market_high": float(market_high),
-                            "message": (
-                                f"Transaction price {reported_price:,.2f} for {symbol} on {transaction_date} "
-                                f"may be a total transaction value: dividing by {amount_transacted:,.0f} gives in-range unit price {unit_price_candidate:,.2f} (ID: {record_id})"
-                            ),
+                            "message": message,
                             "severity": "flagged"
                         })
 
