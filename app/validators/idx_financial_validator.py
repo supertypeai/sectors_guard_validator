@@ -10,6 +10,7 @@ import pytz
 import json
 
 from .data_validator import DataValidator
+from ..checks.financial_identities import FCF_COLS, fcf_identity_violations
 from ..core.calendar import TradingCalendar, is_stale
 from ..database.connection import get_supabase_client
 
@@ -503,6 +504,13 @@ class IDXFinancialValidator(DataValidator):
             return obj.tolist()
         return obj
 
+    def _bank_symbols(self) -> set:
+        if getattr(self, "_banks", None) is None:
+            rows = (self.supabase.table("idx_company_profile").select("symbol")
+                    .eq("sub_sector_id", 19).execute().data or [])
+            self._banks = {r["symbol"] for r in rows}
+        return self._banks
+
     async def _add_identity_anomalies(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
         """Check core accounting identities (Metrik 1)."""
         anomalies: List[Dict[str, Any]] = []
@@ -633,31 +641,10 @@ class IDXFinancialValidator(DataValidator):
                         "difference_pct": (abs(diff_val) / base * 100.0) if base else None,
                         "severity": "info"
                     })
-        # 5. Free cash flow = CFO - Capex (skip if sub_sector_id==19)
-        if all(c in x.columns for c in ['free_cash_flow','net_operating_cash_flow','capital_expenditure','symbol']):
-            for _, r in x.iterrows():
-                symbol = r.get('symbol')
-                try:
-                    result = await self._get_company_data(symbol)
-                    if hasattr(result, 'empty') and not result.empty:
-                        sub_sector_id = int(result.iloc[0].get('sub_sector_id', None))
-                    if sub_sector_id == 19:
-                        continue  # skip FCF check for sub_sector_id 19
-                    expected = r['net_operating_cash_flow'] - r['capital_expenditure']
-                    fcf = r['free_cash_flow']
-                    tol = max(abs(expected) * 0.05, 5e8)
-                    if abs(fcf - expected) > tol:
-                        anomalies.append({
-                            "type": "identity_violation",
-                            "metric": "free_cash_flow=CFO-capex",
-                            "message": "Free cash flow does not equal CFO minus Capex",
-                            "symbol": symbol,
-                            "date": r.get('date').strftime('%Y-%m-%d') if isinstance(r.get('date'), (pd.Timestamp, datetime)) else r.get('date'),
-                            "severity": "info"
-                        })
-                except Exception:
-                    pass
-        
+        # 5. Free cash flow = CFO - |capex| (banks excluded)
+        if all(c in x.columns for c in FCF_COLS):
+            anomalies.extend(fcf_identity_violations(x, self._bank_symbols()))
+
         # 6. Total revenue ≈ net_interest_income + non_interest_income (DISABLED - high false positive)
         if 'total_revenue' in x.columns and ('net_interest_income' in x.columns or 'non_interest_income' in x.columns):
             comp = x.get('net_interest_income', pd.Series([0]*len(x))).fillna(0) + x.get('non_interest_income', pd.Series([0]*len(x))).fillna(0)
