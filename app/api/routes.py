@@ -3,12 +3,13 @@ API routes for validation and dashboard endpoints
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from typing import List, Dict, Any, Optional
+from fastapi.responses import JSONResponse
+from typing import List, Dict, Any, Optional, Tuple
 import time
 import os
 import asyncio
 import httpx
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from ..core.persist import record_run, store_legacy_row
 from ..database.connection import get_supabase_client
@@ -34,6 +35,33 @@ _LOCAL_CACHE = {}
 
 validation_router = APIRouter()
 dashboard_router = APIRouter()
+
+HEARTBEAT_HOURS = float(os.getenv("GUARD_HEARTBEAT_HOURS", "26"))
+_HEARTBEAT_CACHE: Dict[str, Any] = {}
+
+
+def _heartbeat_payload() -> Tuple[Dict[str, Any], int]:
+    try:
+        rows = (get_supabase_client().table("guard_run").select("finished_at")
+                .not_.is_("finished_at", "null")
+                .order("finished_at", desc=True).limit(1).execute().data)
+    except Exception:
+        return {"ok": False, "reason": "db_unreachable"}, 503
+    if not rows:
+        return {"ok": False, "reason": "no_runs"}, 503
+    last = datetime.fromisoformat(rows[0]["finished_at"].replace("Z", "+00:00"))
+    age_h = (datetime.now(timezone.utc) - last).total_seconds() / 3600
+    ok = age_h <= HEARTBEAT_HOURS
+    return {"ok": ok, "age_hours": round(age_h, 1)}, 200 if ok else 503
+
+
+@validation_router.get("/heartbeat")
+def heartbeat():
+    now = time.monotonic()
+    if not _HEARTBEAT_CACHE or now - _HEARTBEAT_CACHE["at"] >= 60:
+        _HEARTBEAT_CACHE.update(at=now, value=_heartbeat_payload())
+    body, code = _HEARTBEAT_CACHE["value"]
+    return JSONResponse(body, status_code=code)
 
 
 async def _store_and_alert(name: str, result: Dict[str, Any], email_as: Optional[str] = None, **overrides) -> None:
