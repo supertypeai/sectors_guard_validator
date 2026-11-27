@@ -6,7 +6,10 @@ from .core import Expected
 
 OWNER = "data-pipeline"
 
-EXPECTED: tuple = ()
+EXPECTED: tuple = (
+    Expected("financials_annual", "negative_debt", (("symbol", "CRAB.JK"),),
+             "Negative total debt confirmed against the filing", OWNER, date(2027, 11, 30)),
+)
 
 
 def is_expected(target: str, check: str, finding: dict, today: date) -> bool:

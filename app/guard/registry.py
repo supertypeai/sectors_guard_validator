@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
+from .expected import OWNER
+from .rules import financials
 
 TARGETS = {t.name: t for t in (
     Target("tier1_prices", 1, "data-pipeline", (21,), (
@@ -17,6 +19,14 @@ TARGETS = {t.name: t for t in (
     ), "Derived tables are at least as fresh as their sources"),
     Target("pipeline_health", 1, "data-pipeline", (8,), (CronHealth(),),
            "Every active pg_cron job ran on schedule and did not fail"),
+    Target("financials_annual", 3, OWNER, (6,), financials.ANNUAL_RULES,
+           "Annual financials obey identities, signs and scale"),
+    Target("financials_quarterly", 3, OWNER, (6,), financials.QUARTERLY_RULES,
+           "Quarterly financials obey identities, signs and scale"),
+    Target("financial_sources", 3, OWNER, (6,), financials.SOURCE_RULES,
+           "Each raw source is consistent and the sources agree", weekdays=(0,)),
+    Target("website_financials", 3, OWNER, (6,), financials.WEBSITE_RULES,
+           "The stock page's historical_financials obey the FCF identity"),
 )}
 
 LEGACY_SETTINGS = {

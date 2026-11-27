@@ -150,15 +150,18 @@ class RunContext:
     def calendar(market: str) -> TradingCalendar:
         return TradingCalendar.for_market(market)
 
-    def load(self, db, spec: Load) -> list[dict]:
+    def once(self, key, make):
         with self.lock:
-            slot = self.cache.setdefault(spec, {"lock": threading.Lock()})
+            slot = self.cache.setdefault(key, {"lock": threading.Lock()})
         with slot["lock"]:
-            if "rows" not in slot and "error" not in slot:
+            if "value" not in slot and "error" not in slot:
                 try:
-                    slot["rows"] = fetch_table(lambda: spec.query(db, self), spec.table)
+                    slot["value"] = make()
                 except Exception as e:
                     slot["error"] = e
             if "error" in slot:
                 raise slot["error"]
-            return slot["rows"]
+            return slot["value"]
+
+    def load(self, db, spec: Load) -> list[dict]:
+        return self.once(spec, lambda: fetch_table(lambda: spec.query(db, self), spec.table))
