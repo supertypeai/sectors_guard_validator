@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -135,7 +136,7 @@ class Expected:
 
     def covers(self, target: str, check: str, finding: dict, today: date) -> bool:
         return ((self.target, self.check) == (target, check) and today <= self.expires
-                and all(finding.get(k) == v for k, v in self.match))
+                and all(json.loads(json.dumps(finding.get(k), default=str)) == v for k, v in self.match))
 
 
 @dataclass(frozen=True)

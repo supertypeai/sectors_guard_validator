@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from ..core.persist import record_run
 from ..core.severity import FAIL, WARN, legacy_status
 from .core import ERROR, NO_DATA, PASS, SKIPPED, WIB, RunContext, iso_z
-from .expected import is_expected
+from . import expected
 from .registry import TARGETS, due
 from .report import send_report
 from .settings import SettingsStore
@@ -28,7 +28,7 @@ def _result(name: str, status: str, rows: int = 0, ms: int = 0, error: str | Non
             "error": error, "suppressed": suppressed}
 
 
-def _run_check(target: str, check, ctx, db, s) -> tuple[dict, list[dict]]:
+def _run_check(target: str, check, ctx, db, s, exceptions=()) -> tuple[dict, list[dict]]:
     if not s["enabled"]:
         return _result(check.name, SKIPPED), []
     t0 = time.perf_counter()
@@ -37,7 +37,7 @@ def _run_check(target: str, check, ctx, db, s) -> tuple[dict, list[dict]]:
     except Exception as e:
         return _result(check.name, ERROR, ms=_ms(t0), error=f"{type(e).__name__}: {e}"[:1000]), []
     kept = [{"type": check.name, **f, "severity": s["severity"]} for f in found
-            if not is_expected(target, check.name, f, ctx.today)]
+            if not expected.is_expected(exceptions, target, check.name, f, ctx.today)]
     no_data = not rows and not check.empty_ok
     status = NO_DATA if no_data else (s["severity"] if kept else PASS)
     return _result(check.name, status, rows, _ms(t0), "no rows scanned" if no_data else None,
@@ -77,8 +77,10 @@ async def run_target(db, target, now: datetime | None = None, store: bool = True
     if blocked:
         pairs = [(_result(c.name, SKIPPED, error=blocked), []) for c in target.checks]
     else:
+        exceptions = await asyncio.to_thread(expected.load, db)
         pairs = await asyncio.gather(*(
-            asyncio.to_thread(_run_check, target.name, c, ctx, db, settings.resolve(target.name, c.name, c.settings))
+            asyncio.to_thread(_run_check, target.name, c, ctx, db,
+                              settings.resolve(target.name, c.name, c.settings), exceptions)
             for c in target.checks))
     checks = [c for c, _ in pairs]
     anomalies = [a for _, found in pairs for a in found]

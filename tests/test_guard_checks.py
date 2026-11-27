@@ -66,8 +66,8 @@ async def test_run_target_records_error_skip_and_configured_severity():
 
 @pytest.mark.asyncio
 async def test_expected_findings_are_suppressed_and_empty_loads_are_no_data(monkeypatch):
-    monkeypatch.setattr(expected, "EXPECTED", (Expected("t", "rows", (("symbol", "OK.JK"),), "by design", "o",
-                                                        date(2099, 1, 1)),))
+    monkeypatch.setattr(expected, "load", lambda db: (Expected("t", "rows", (("symbol", "OK.JK"),), "by design",
+                                                               "o", date(2099, 1, 1)),))
     found = Rule("rows", {"r": Load("x", "symbol")}, lambda data, ctx, s: [
         {"symbol": r["symbol"], "message": "m"} for r in data["r"]])
     empty = Rule("empty", {"e": Load("y", "symbol")}, lambda data, ctx, s: [])

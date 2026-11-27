@@ -1,7 +1,7 @@
 from datetime import date
 
 from app.core.fetch import ORDER_KEYS
-from app.guard.expected import EXPECTED
+from app.guard.expected import FALLBACK
 from app.guard.registry import TARGETS
 
 
@@ -19,5 +19,5 @@ def test_targets_are_complete_and_loads_are_pageable():
 
 def test_expected_entries_point_at_real_checks():
     checks = {(t.name, c.name) for t in TARGETS.values() for c in t.checks}
-    for e in EXPECTED:
+    for e in FALLBACK:
         assert (e.target, e.check) in checks and e.reason and e.owner and isinstance(e.expires, date), e

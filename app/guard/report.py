@@ -8,7 +8,7 @@ from ..core.fetch import fetch_all, or_filter
 from ..core.severity import FAIL
 from .alerts import post
 from .core import PASS, WIB, iso_z, parse_ts
-from .expected import expiring
+from . import expected
 from .layer2 import TARGET as LAYER2
 from .lifecycle import ACTIVE
 
@@ -51,7 +51,7 @@ def build(db, now: datetime | None = None) -> dict:
                            .gte("at", day).order("at", desc=True).execute().data or [],
         **_notes_section(db, [r for r in recent if r["target"] == LAYER2], day, week),
         "expected_expiring": [f"{e.target}/{e.check} {dict(e.match)} until {e.expires}"
-                              for e in expiring(now.astimezone(WIB).date())],
+                              for e in expected.expiring(expected.load(db), now.astimezone(WIB).date())],
     }
 
 
