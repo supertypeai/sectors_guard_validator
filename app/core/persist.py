@@ -9,7 +9,7 @@ from postgrest.types import ReturnMethod
 
 from ..guard.alerts import notify
 from ..guard.core import iso_z
-from ..guard.lifecycle import ACTIVE, REGRESS_DAYS, plan
+from ..guard.lifecycle import ACTIVE, REGRESS_DAYS, REPORTED, plan
 from .fetch import fetch_all, or_filter
 from .fingerprint import to_finding
 from .severity import run_status
@@ -71,7 +71,7 @@ def _age_unseen(db, target: str, run_id: int, now: datetime) -> None:
     for values, op, n in (({"state": "resolved", "resolved_at": now.isoformat()}, "gte", 1),
                           ({"clean_runs": 1}, "eq", 0)):
         q = (db.table("guard_finding").update(values, returning=ReturnMethod.minimal)
-             .eq("target", target).in_("state", list(ACTIVE)))
+             .eq("target", target).neq("check_name", REPORTED).in_("state", list(ACTIVE)))
         getattr(or_filter(q, f"last_run_id.is.null,last_run_id.neq.{run_id}"), op)("clean_runs", n).execute()
 
 

@@ -8,6 +8,7 @@ from .core import parse_ts
 
 REGRESS_DAYS = 14
 ACTIVE = ("open", "acknowledged", "regressed")
+REPORTED = "reported"
 _BUMP = {INFO: WARN, WARN: FAIL, FAIL: FAIL}
 
 

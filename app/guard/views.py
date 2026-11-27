@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -9,6 +10,9 @@ from ..core.severity import FAIL, INFO, WARN
 from .core import WIB, iso_z, parse_ts
 from .lifecycle import ACTIVE
 from .registry import TARGETS, due
+
+IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+SAMPLES = 3
 
 VIEWS = ("attention", "open", "acknowledged", "snoozed", "resolved")
 SORTS = {"newest": ("first_seen", True), "oldest": ("first_seen", False), "recent": ("last_seen", True)}
@@ -126,4 +130,125 @@ def overview(db, now: datetime) -> dict:
         "targets": [{**schedule_view(t), "last_run": latest.get(t.name), "counts": dict(counts[t.name])}
                     for t in TARGETS.values()],
         "next": next_runs(now),
+    }
+
+
+def _bucket(rows: list[dict], samples: int = SAMPLES) -> list[dict]:
+    acc: dict = {}
+    for r in rows:
+        g = acc.setdefault((r["target"], r["check_name"]), {"target": r["target"], "check_name": r["check_name"],
+                                                            "count": 0, "severity": INFO, "samples": []})
+        g["count"] += 1
+        if RANK[r["severity"]] < RANK[g["severity"]]:
+            g["severity"] = r["severity"]
+        if len(g["samples"]) < samples:
+            g["samples"].append({k: r[k] for k in ("fingerprint", "severity", "message") if k in r})
+    return sorted(acc.values(), key=lambda g: (RANK[g["severity"]], -g["count"]))
+
+
+def changes(db, since: datetime, now: datetime) -> dict:
+    ts = iso_z(since)
+    cols = "fingerprint,target,check_name,severity,message,state"
+    new = fetch_all(lambda: db.table("guard_finding").select(cols).gte("first_seen", ts), order=("fingerprint",))
+    regressed = fetch_all(lambda: db.table("guard_finding").select(cols).eq("state", "regressed").gte("last_seen", ts),
+                          order=("fingerprint",))
+    resolved = fetch_all(lambda: db.table("guard_finding").select(cols).eq("state", "resolved")
+                         .gte("resolved_at", ts), order=("fingerprint",))
+    runs = (db.table("guard_run").select("id,target,status,started_at,findings,error").gte("started_at", ts)
+            .order("id", desc=True).limit(300).execute().data or [])
+    log = (db.table("guard_event").select("id,at,actor,action,target,check_name,summary,fingerprints,detail")
+           .gte("at", ts).order("id", desc=True).limit(100).execute().data or [])
+    return {
+        "since": since.isoformat(), "next_since": now.isoformat(),
+        "new": {"count": len(new), "groups": _bucket(new)},
+        "regressed": {"count": len(regressed), "groups": _bucket(regressed)},
+        "resolved": {"count": len(resolved), "groups": _bucket(resolved, 0)},
+        "runs": {"count": len(runs), "by_status": dict(Counter(r["status"] for r in runs)),
+                 "problems": [r for r in runs if r["status"] in ("ERROR", FAIL)][:20]},
+        "activity": [{**{k: e[k] for k in ("id", "at", "actor", "action", "target", "check_name", "summary")},
+                      "findings": len(e["fingerprints"]), "via": (e.get("detail") or {}).get("via", "ui")}
+                     for e in log],
+    }
+
+
+def reads(check) -> list[dict]:
+    if loads := getattr(check, "loads", None):
+        return [{"table": l.table, "columns": l.columns, "date_column": l.date_column} for l in loads.values()]
+    out = []
+    if table := getattr(check, "table", None):
+        out.append({"table": table, "columns": None, "date_column": getattr(check, "column", None)})
+    if source := getattr(check, "source", None):
+        out.append({"table": source, "columns": None, "date_column": getattr(check, "source_column", None)})
+    return out
+
+
+def _sources() -> dict:
+    out: dict = {}
+    for t in TARGETS.values():
+        for c in t.checks:
+            for r in reads(c):
+                s = out.setdefault(r["table"], {"columns": set(), "date_columns": set()})
+                s["columns"] |= set((r["columns"] or "").split(",")) - {""}
+                if r["date_column"]:
+                    s["date_columns"].add(r["date_column"])
+    return out
+
+
+SOURCES = _sources()
+
+
+def _ident(name: str) -> str:
+    if not IDENT.match(name or ""):
+        raise ValueError(f"invalid column name {name!r}")
+    return name
+
+
+def source_rows(db, table: str, columns: list[str], where: dict, date_column: str | None, date_from: str | None,
+                date_to: str | None, limit: int) -> dict:
+    if table not in SOURCES:
+        raise LookupError(f"table must be one the checks read: {sorted(SOURCES)}")
+    spec = SOURCES[table]
+    cols = [_ident(c) for c in columns] or sorted(spec["columns"]) or ["*"]
+    dc = _ident(date_column) if date_column else next(iter(sorted(spec["date_columns"])), None)
+    q = db.table(table).select(",".join(cols))
+    for k, v in where.items():
+        if isinstance(v, (dict, list)) or v is None:
+            raise ValueError(f"where.{k} must be a scalar")
+        q = q.eq(_ident(k), v)
+    if (date_from or date_to) and not dc:
+        raise ValueError("this table has no date column; pass date_column")
+    if date_from:
+        q = q.gte(dc, date_from)
+    if date_to:
+        q = q.lte(dc, date_to)
+    if dc:
+        q = q.order(f"{dc}.desc")
+    rows = q.limit(max(1, min(limit, 200))).execute().data or []
+    return {"table": table, "rows": rows, "count": len(rows), "ordered_by": dc}
+
+
+def target_health(db, target: str, now: datetime) -> dict:
+    t = TARGETS.get(target)
+    if t is None:
+        raise LookupError(f"unknown target {target}")
+    runs = (db.table("guard_run").select("id,status,started_at,finished_at,rows_scanned,findings,error")
+            .eq("target", target).order("id", desc=True).limit(10).execute().data or [])
+    active = fetch_all(lambda: db.table("guard_finding").select("fingerprint,check_name,severity,state,muted_until")
+                       .eq("target", target).in_("state", list(ACTIVE)), order=("fingerprint",))
+    by_check: dict = defaultdict(Counter)
+    for f in active:
+        snoozed = (parse_ts(f["muted_until"]) or now) > now
+        by_check[f["check_name"]]["snoozed" if snoozed else f["state"] if f["state"] != "open" else f["severity"]] += 1
+    exceptions = (db.table("guard_exception").select("id,check_name,match,reason,actor,expires").eq("target", target)
+                  .order("expires").execute().data or [])
+    log = (db.table("guard_event").select("id,at,actor,action,check_name,summary,detail").eq("target", target)
+           .order("id", desc=True).limit(15).execute().data or [])
+    return {
+        **schedule_view(t),
+        "next_run": next((s["at"] for s in next_runs(now, 24 * 8) if target in s["targets"]), None),
+        "runs": runs,
+        "open_by_check": {c: dict(n) for c, n in by_check.items()},
+        "exceptions": exceptions,
+        "recent_activity": [{**{k: e[k] for k in ("id", "at", "actor", "action", "check_name", "summary")},
+                             "via": (e.get("detail") or {}).get("via", "ui")} for e in log],
     }

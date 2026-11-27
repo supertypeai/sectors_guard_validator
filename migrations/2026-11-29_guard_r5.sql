@@ -19,14 +19,18 @@ create table if not exists public.guard_event (
   id            bigint generated always as identity primary key,
   at            timestamptz not null default now(),
   actor         text not null,
-  action        text not null check (action in ('ack','snooze','resolve','reopen','label','setting','run',
-                                                 'exception_add','exception_delete')),
+  action        text not null,
   target        text,
   check_name    text,
   fingerprints  text[] not null default '{}',
   summary       text not null default '',
   detail        jsonb not null default '{}'::jsonb
 );
+alter table public.guard_event drop constraint if exists guard_event_action_check;
+alter table public.guard_event add constraint guard_event_action_check
+  check (action in ('ack','snooze','resolve','reopen','undo','label','setting','run','exception_add',
+                    'exception_delete','comment','report'));
+create index if not exists guard_event_via_idx on public.guard_event ((detail->>'via'));
 create index if not exists guard_event_at_idx on public.guard_event (at desc);
 create index if not exists guard_event_fp_idx on public.guard_event using gin (fingerprints);
 

@@ -6,17 +6,21 @@ from tests.fakes import FakeDB
 
 
 def test_bulk_snooze_updates_once_and_logs_one_event(client, auth_header, monkeypatch):
-    db = FakeDB(rows={"guard_finding": [{"fingerprint": "a", "target": "t", "check_name": "c", "message": "m"},
-                                        {"fingerprint": "b", "target": "t", "check_name": "c", "message": "m"}]})
+    row = {"target": "t", "check_name": "c", "message": "m", "state": "open", "ack_by": None}
+    db = FakeDB(rows={"guard_finding": [{**row, "fingerprint": "a"}, {**row, "fingerprint": "b"},
+                                        {**row, "fingerprint": "r", "state": "resolved"}]})
     monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
-    body = {"actor": "ana", "action": "snooze", "fingerprints": ["a", "b"], "note": "vendor late", "days": 7}
+    body = {"actor": "ana", "action": "snooze", "fingerprints": ["a", "b", "r"], "note": "vendor late", "days": 7}
     assert client.post("/api/guard/findings/bulk", json={**body, "days": 40}, headers=auth_header).status_code == 422
     assert client.post("/api/guard/findings/bulk", json={**body, "note": " "}, headers=auth_header).status_code == 422
     r = client.post("/api/guard/findings/bulk", json=body, headers=auth_header)
-    assert r.status_code == 200 and r.json()["updated"] == 2
-    assert len(db.ops_for("guard_finding", "update")) == 1
+    assert r.status_code == 200 and r.json()["skipped"] == ["r"]
+    [update] = db.ops_for("guard_finding", "update")
+    assert set(update) == {"muted_until", "snooze_reason"}
     [event] = db.ops_for("guard_event", "insert")
     assert event["action"] == "snooze" and event["fingerprints"] == ["a", "b"] and event["target"] == "t"
+    assert event["detail"]["prior"]["a"] == {"muted_until": None, "snooze_reason": None}
+    assert event["detail"]["via"] == "ui"
 
 
 def test_next_runs_respect_hours_and_weekdays():

@@ -9,11 +9,11 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 
 from ..core.fetch import or_filter
-from ..core.fingerprint import KEY_FIELDS
 from ..database.connection import get_supabase_client
-from ..guard import events, layer2, views
-from ..guard.core import WIB
+from ..guard import actions, events, layer2, views
+from ..guard.core import WIB, parse_ts
 from ..guard.expected import COLS as EXCEPTION_COLS
+from ..guard.lifecycle import ACTIVE
 from ..guard.registry import LEGACY_SETTINGS, TARGETS, specs
 from ..guard.report import send_report
 from ..guard.runner import run_due, run_target
@@ -21,13 +21,21 @@ from ..guard.settings import SettingsStore, save_setting
 
 guard_router = APIRouter()
 logger = logging.getLogger(__name__)
-FP_CHUNK = 100
 FINDING_COLS = ("fingerprint,target,check_name,key,period,severity,state,message,first_seen,last_seen,"
                 "muted_until,snooze_reason,ack_by,ack_at,ack_note,resolved_at")
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _guarded(fn, *args):
+    try:
+        return fn(*args)
+    except LookupError as e:
+        raise HTTPException(404, str(e).strip("'\""))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
 
 
 def _need(value: str, what: str) -> str:
@@ -83,7 +91,8 @@ def _settings_view(store: SettingsStore, target: str, check: str, spec: dict) ->
 def manifest():
     store = SettingsStore.load(get_supabase_client())
     targets = [{**views.schedule_view(t),
-                "checks": [{"name": c.name, "settings": _settings_view(store, t.name, c.name, c.settings)}
+                "checks": [{"name": c.name, "reads": views.reads(c),
+                            "settings": _settings_view(store, t.name, c.name, c.settings)}
                            for c in t.checks]}
                for t in TARGETS.values()]
     legacy = [{"target": t, "check": c, "settings": _settings_view(store, t, c, spec)}
@@ -138,8 +147,14 @@ def finding(fp: str):
     seen = (db.table("guard_finding_seen").select("run_id,guard_run(started_at,status)").eq("fingerprint", fp)
             .order("run_id", desc=True).limit(30).execute().data or [])
     log = (db.table("guard_event").select("id,at,actor,action,summary,detail").contains("fingerprints", [fp])
-           .order("at", desc=True).limit(50).execute().data or [])
-    return {"finding": rows[0], "notes": notes, "seen": seen, "events": log}
+           .order("id", desc=True).limit(50).execute().data or [])
+    f = rows[0]
+    related = []
+    if symbol := (f.get("key") or {}).get("symbol"):
+        related = (db.table("guard_finding").select("fingerprint,target,check_name,severity,state,message,first_seen")
+                   .contains("key", {"symbol": symbol}).in_("state", list(ACTIVE)).neq("fingerprint", fp)
+                   .order("first_seen", desc=True).limit(20).execute().data or [])
+    return {"finding": f, "notes": notes, "seen": seen, "events": log, "related": related}
 
 
 class Bulk(BaseModel):
@@ -150,46 +165,15 @@ class Bulk(BaseModel):
     days: int = 7
 
 
-def _values(b: Bulk, actor: str) -> dict:
-    now = _now().isoformat()
-    if b.action == "ack":
-        return {"state": "acknowledged", "ack_by": actor, "ack_at": now, "ack_note": b.note}
-    if b.action == "resolve":
-        return {"state": "resolved", "resolved_at": now, "clean_runs": 0, "ack_by": actor, "ack_at": now,
-                "ack_note": b.note}
-    if b.action == "reopen":
-        return {"state": "open", "muted_until": None, "snooze_reason": None, "ack_by": None, "ack_at": None,
-                "ack_note": None, "resolved_at": None}
-    if not 1 <= b.days <= 30:
-        raise HTTPException(422, "days must be 1-30")
-    return {"muted_until": (_now() + timedelta(days=b.days)).isoformat(), "snooze_reason": _need(b.note, "reason"),
-            "ack_by": actor, "ack_at": now}
-
-
-def _act(b: Bulk) -> list[dict]:
-    actor = _need(b.actor, "actor")
-    fps = list(dict.fromkeys(b.fingerprints))
-    if not 1 <= len(fps) <= 500:
-        raise HTTPException(422, "between 1 and 500 fingerprints")
-    values, db, rows = _values(b, actor), get_supabase_client(), []
-    for i in range(0, len(fps), FP_CHUNK):
-        rows += (db.table("guard_finding").update(values).in_("fingerprint", fps[i:i + FP_CHUNK])
-                 .execute().data or [])
-    if rows:
-        pairs = {(r["target"], r["check_name"]) for r in rows}
-        target, check = next(iter(pairs)) if len(pairs) == 1 else (None, None)
-        what = f"{len(rows)} findings" if len(rows) > 1 else rows[0]["message"][:120]
-        summary = f"{what} · {b.note}" if b.note else what
-        if b.action == "snooze":
-            summary = f"{what} · {b.days} days · {b.note}"
-        events.record(db, actor, b.action, target=target, check=check, fingerprints=[r["fingerprint"] for r in rows],
-                      summary=summary, detail={"days": b.days} if b.action == "snooze" else {})
-    return rows
+def _act(b: Bulk) -> dict:
+    return _guarded(actions.act, get_supabase_client(), _need(b.actor, "actor"), b.action, b.fingerprints, b.note,
+                    b.days, _now())
 
 
 @guard_router.post("/findings/bulk")
 def bulk(body: Bulk):
-    return {"updated": len(_act(body))}
+    out = _act(body)
+    return {"updated": out["updated"], "skipped": out["skipped"], "event_id": out["event_id"]}
 
 
 class Actor(BaseModel):
@@ -202,11 +186,65 @@ class Snooze(Actor):
 
 
 def _one(fp: str, action: str, body: Actor) -> dict:
-    rows = _act(Bulk(actor=body.actor, action=action, fingerprints=[fp], note=body.note,
-                     days=getattr(body, "days", 7)))
-    if not rows:
-        raise HTTPException(404, "finding not found")
-    return rows[0]
+    out = _act(Bulk(actor=body.actor, action=action, fingerprints=[fp], note=body.note,
+                    days=getattr(body, "days", 7)))
+    if not out["rows"]:
+        raise HTTPException(404, "finding not found or already in that state")
+    return out["rows"][0]
+
+
+@guard_router.post("/events/{event_id}/undo")
+def undo_event(event_id: int, body: Actor):
+    return _guarded(actions.undo, get_supabase_client(), _need(body.actor, "actor"), event_id, _now())
+
+
+class CommentIn(BaseModel):
+    actor: str
+    text: str
+    fingerprint: str | None = None
+    target: str | None = None
+    check: str | None = None
+
+
+@guard_router.post("/comments")
+def add_comment(body: CommentIn):
+    return _guarded(actions.comment, get_supabase_client(), _need(body.actor, "actor"), body.text, body.fingerprint,
+                    body.target, body.check)
+
+
+class ReportIn(BaseModel):
+    actor: str
+    target: str
+    message: str
+    severity: Literal["FAIL", "WARN", "INFO"] = "WARN"
+    key: dict = {}
+    period: str | None = None
+    details: str = ""
+
+
+@guard_router.post("/reports")
+def report_issue(body: ReportIn):
+    return _guarded(actions.report, get_supabase_client(), _need(body.actor, "actor"), body.target, body.message,
+                    body.severity, body.key, body.period, body.details, _now())
+
+
+@guard_router.get("/changes")
+def changes(since: str | None = None, hours: int = 24):
+    start = parse_ts(since) if since else _now() - timedelta(hours=max(1, min(hours, 24 * 30)))
+    if start is None:
+        raise HTTPException(422, "since must be an ISO timestamp")
+    return views.changes(get_supabase_client(), start, _now())
+
+
+@guard_router.get("/targets/{target}/health")
+def target_health(target: str):
+    return _guarded(views.target_health, get_supabase_client(), target, _now())
+
+
+@guard_router.get("/sources")
+def sources():
+    return {t: {"columns": sorted(s["columns"]), "date_columns": sorted(s["date_columns"])}
+            for t, s in sorted(views.SOURCES.items())}
 
 
 @guard_router.post("/findings/{fp}/ack")
@@ -316,13 +354,13 @@ def exceptions():
 
 
 def _match(raw) -> dict:
-    match = json.loads(raw) if isinstance(raw, str) else raw
+    try:
+        match = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        raise HTTPException(422, "match must be a JSON object")
     if not isinstance(match, dict) or not match:
         raise HTTPException(422, "match needs at least one field")
-    bad = [k for k, v in match.items() if k not in KEY_FIELDS or isinstance(v, (dict, list)) or v in (None, "")]
-    if bad:
-        raise HTTPException(422, f"match fields must be key fields with a value: {bad}")
-    return match
+    return _guarded(actions.clean_key, match)
 
 
 def _known(target: str, check: str) -> None:
@@ -375,10 +413,17 @@ def delete_exception(exc_id: int, body: Actor):
 
 @guard_router.get("/activity")
 def activity(actor: str | None = None, action: str | None = None, target: str | None = None,
-             since: str | None = None, q: str = "", limit: int = 50, offset: int = 0):
+             since: str | None = None, q: str = "", via: str | None = None, fingerprint: str | None = None,
+             limit: int = 50, offset: int = 0):
     offset, limit = _page(limit, offset, cap=1000)
     db = get_supabase_client()
     query = db.table("guard_event").select("*", count="exact")
+    if via == "ui":
+        query = or_filter(query, "detail->>via.is.null,detail->>via.eq.ui")
+    elif via:
+        query = query.eq("detail->>via", via)
+    if fingerprint:
+        query = query.contains("fingerprints", [fingerprint])
     if actor:
         query = query.in_("actor", list(_csv(actor)))
     if action:
