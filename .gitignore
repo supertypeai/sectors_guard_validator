@@ -146,3 +146,4 @@ vite.config.ts.timestamp-*
 *.json
 !config/*.json
 *.csv
+/plans/
