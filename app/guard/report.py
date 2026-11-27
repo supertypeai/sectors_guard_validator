@@ -55,10 +55,14 @@ def build(db, now: datetime | None = None) -> dict:
     }
 
 
+def _plain(text: str) -> str:
+    return " ".join(str(text).translate({ord(c): " " for c in "<>@*_~`|"}).split())
+
+
 def _layer2(db, runs: list, since: str) -> dict:
     last = runs[-1] if runs else None
     if last is None or last["status"] != PASS:
-        return {"ok": False, "error": (last or {}).get("error") or "no run in 26h"}
+        return {"ok": False, "error": (last or {}).get("error") or "no run in 24h"}
     notes = fetch_all(lambda: db.table("guard_note").select("id,fingerprint,label,explanation").gte("created_at", since),
                       order=("id",))
     return {"ok": True, "labels": dict(Counter(n["label"] for n in notes)),
@@ -96,7 +100,7 @@ def to_text(r: dict) -> str:
     l2, agree = r["layer2"], r["agreement"]
     if l2["ok"]:
         lines.append("Layer 2: " + (", ".join(f"{k} {v}" for k, v in sorted(l2["labels"].items())) or "no notes"))
-        lines += [f"  needs a person: {n['fingerprint'][:10]} {n['explanation'][:160]}" for n in l2["needs_person"]]
+        lines += [f"  needs a person: {n['fingerprint'][:10]} {_plain(n['explanation'])[:160]}" for n in l2["needs_person"]]
     else:
         lines.append(f"Layer 2 not run: {str(l2['error'])[:200]}")
     if agree["reviewed"]:

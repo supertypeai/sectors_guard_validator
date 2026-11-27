@@ -44,7 +44,7 @@ _HEARTBEAT_CACHE: Dict[str, Any] = {}
 def _heartbeat_payload() -> Tuple[Dict[str, Any], int]:
     try:
         rows = (get_supabase_client().table("guard_run").select("finished_at")
-                .not_.is_("finished_at", "null")
+                .not_.is_("finished_at", "null").neq("target", "layer2")
                 .order("finished_at", desc=True).limit(1).execute().data)
     except Exception:
         return {"ok": False, "reason": "db_unreachable"}, 503

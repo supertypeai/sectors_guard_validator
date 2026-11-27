@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -14,6 +15,7 @@ from ..guard.runner import run_due, run_target
 from ..guard.settings import SettingsStore, save_setting
 
 guard_router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 class RunRequest(BaseModel):
@@ -80,6 +82,7 @@ def findings(target: str | None = None, state: str = "open,regressed,acknowledge
     try:
         notes = layer2.latest_notes(db, [f["fingerprint"] for f in rows])
     except Exception:
+        logger.warning("guard notes unavailable", exc_info=True)
         notes = {}
     return {"findings": [{**f, "note": notes.get(f["fingerprint"])} for f in rows]}
 

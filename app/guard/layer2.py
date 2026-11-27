@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("layer2_prompt.md")
 TARGET = "layer2"
 CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, NOTE_CHUNK = 40, 8, 3, 20, 200
+CANDIDATES, RENOTE_DAYS, NOTE_ROWS = 1000, 7, 5000
 LABELS = ("real_error", "expected", "needs_person")
 COLS = "fingerprint,target,check_name,key,period,severity,state,message,first_seen"
 
@@ -64,14 +65,25 @@ def recently_passed(db, now: datetime) -> bool:
     return bool(rows)
 
 
+def _recently_noted(db, fingerprints: list[str], since: str) -> set:
+    out = set()
+    for i in range(0, len(fingerprints), NOTE_CHUNK):
+        out |= {n["fingerprint"] for n in db.table("guard_note").select("fingerprint")
+                .in_("fingerprint", fingerprints[i:i + NOTE_CHUNK]).gte("created_at", since).execute().data or []}
+    return out
+
+
 def export(db, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
+    since = iso_z(now - timedelta(days=RENOTE_DAYS))
     rows: list = []
     for sev in (FAIL, WARN):
         if len(rows) < CAP:
             q = or_filter(db.table("guard_finding").select(COLS).eq("severity", sev).in_("state", ["open", "regressed"]),
                           f"muted_until.is.null,muted_until.lt.{iso_z(now)}")
-            rows += q.order("first_seen", desc=True).limit(CAP - len(rows)).execute().data or []
+            candidates = q.order("first_seen", desc=True).limit(CANDIDATES).execute().data or []
+            noted = _recently_noted(db, [f["fingerprint"] for f in candidates], since)
+            rows += [f for f in candidates if f["fingerprint"] not in noted][:CAP - len(rows)]
     findings = [{**f, "evidence": _evidence(db, f)} for f in rows]
     return {"prompt_version": prompt_version(), "generated_at": now.isoformat(),
             "input_hash": _sha(json.dumps(findings, sort_keys=True, default=str), 16), "findings": findings}
@@ -85,12 +97,14 @@ def _record(db, status: str, error: str | None, notes: int) -> None:
 
 
 def valid_notes(notes, exported: dict, model: str) -> list[dict]:
-    known = {f["fingerprint"] for f in exported["findings"]}
-    return [{"fingerprint": n["fingerprint"], "label": n["label"],
-             "explanation": str(n.get("explanation", ""))[:2000], "evidence": str(n.get("evidence", ""))[:4000],
-             "prompt_version": exported["prompt_version"], "model": model, "input_hash": exported["input_hash"]}
-            for n in (notes if isinstance(notes, list) else [])
-            if isinstance(n, dict) and n.get("fingerprint") in known and n.get("label") in LABELS]
+    known, out = {f["fingerprint"] for f in exported["findings"]}, {}
+    for n in notes if isinstance(notes, list) else []:
+        fp = n.get("fingerprint") if isinstance(n, dict) else None
+        if isinstance(fp, str) and fp in known and fp not in out and n.get("label") in LABELS:
+            out[fp] = {"fingerprint": fp, "label": n["label"], "explanation": str(n.get("explanation", ""))[:2000],
+                       "evidence": str(n.get("evidence", ""))[:4000], "prompt_version": exported["prompt_version"],
+                       "model": model, "input_hash": exported["input_hash"]}
+    return list(out.values())
 
 
 def ingest(db, notes, exported: dict, model: str) -> int:
@@ -115,7 +129,8 @@ def latest_notes(db, fingerprints: list[str]) -> dict:
     out: dict = {}
     for i in range(0, len(fingerprints), NOTE_CHUNK):
         rows = (db.table("guard_note").select("id,fingerprint,label,explanation,evidence,reviewed_label,created_at")
-                .in_("fingerprint", fingerprints[i:i + NOTE_CHUNK]).order("id", desc=True).execute().data or [])
+                .in_("fingerprint", fingerprints[i:i + NOTE_CHUNK]).order("id", desc=True).limit(NOTE_ROWS)
+                .execute().data or [])
         for n in rows:
             out.setdefault(n["fingerprint"], n)
     return out

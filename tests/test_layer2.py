@@ -9,6 +9,7 @@ EXPORTED = {"prompt_version": "p", "input_hash": "h", "findings": [{"fingerprint
 def test_ingest_keeps_known_fingerprints_and_labels_and_never_touches_findings():
     db = FakeDB()
     notes = [{"fingerprint": "a", "label": "real_error", "explanation": "x" * 5000},
+             {"fingerprint": "a", "label": "expected"}, {"fingerprint": ["a"], "label": "expected"},
              {"fingerprint": "zzz", "label": "expected"}, {"fingerprint": "b", "label": "close_it"}, "junk"]
     assert layer2.ingest(db, notes, EXPORTED, "m") == 1
     stored = db.ops_for("guard_note", "insert")[0]
@@ -21,13 +22,14 @@ def test_ingest_fails_when_no_valid_note_comes_back():
         layer2.ingest(FakeDB(), {"not": "a list"}, EXPORTED, "m")
 
 
-def test_export_asks_for_fail_before_warn_within_the_cap():
-    db = FakeDB(rows={"guard_finding": [{"fingerprint": f"f{i}", "target": "x", "check_name": "y"} for i in range(3)]})
+def test_export_asks_for_fail_before_warn_skips_recent_notes_and_caps():
+    findings = [{"fingerprint": f"f{i}", "target": "x", "check_name": "y"} for i in range(layer2.CAP + 5)]
+    db = FakeDB(rows={"guard_finding": findings, "guard_note": [{"fingerprint": "f0"}]})
     out = layer2.export(db)
     queries = [ops for t, ops in db.calls if t == "guard_finding"]
     sev = [next(a[1] for n, a, _ in ops if n == "eq" and a[0] == "severity") for ops in queries]
-    limits = [next(a[0] for n, a, _ in ops if n == "limit") for ops in queries]
-    assert sev == ["FAIL", "WARN"] and limits == [layer2.CAP, layer2.CAP - 3] and len(out["findings"]) == 6
+    fps = [f["fingerprint"] for f in out["findings"]]
+    assert sev == ["FAIL"] and len(fps) == layer2.CAP and "f0" not in fps
 
 
 @pytest.mark.parametrize("statuses,paged", [(["ERROR"] * 3, True), (["ERROR", "ERROR", "PASS"], False)])

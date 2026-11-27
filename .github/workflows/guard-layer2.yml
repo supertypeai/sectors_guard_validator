@@ -49,7 +49,7 @@ jobs:
         with:
           name: layer2-input
           path: layer2/input.json
-          retention-days: 30
+          retention-days: 3
 
   review:
     needs: export
@@ -76,13 +76,13 @@ jobs:
           claude_args: |
             --model ${{ env.LAYER2_MODEL }}
             --allowedTools "Read(app/guard/layer2_prompt.md),Read(layer2/input.json),Write(layer2/notes.json)"
-            --disallowedTools "Bash,Edit,WebFetch,WebSearch"
+            --disallowedTools "Bash,Edit,MultiEdit,NotebookEdit,Task,WebFetch,WebSearch"
             --max-turns 30
       - uses: actions/upload-artifact@v4
         with:
           name: layer2-notes
           path: layer2/notes.json
-          retention-days: 30
+          retention-days: 3
 
   ingest:
     needs: [export, review]
@@ -112,7 +112,7 @@ jobs:
 
   record-failure:
     needs: [export, review, ingest]
-    if: failure()
+    if: failure() || cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
