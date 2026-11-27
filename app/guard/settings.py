@@ -51,7 +51,7 @@ def save_setting(db, target: str, check: str, name: str, value, actor: str) -> d
     db.table("guard_setting").upsert({**key, "value": new, "updated_by": actor,
                                       "updated_at": datetime.now(timezone.utc).isoformat()},
                                      on_conflict="target,check_name,name", returning=ReturnMethod.minimal).execute()
-    db.table("guard_setting_audit").insert({**key, "old_value": old[0]["value"] if old else None,
-                                            "new_value": new, "actor": actor},
+    old_value = old[0]["value"] if old else None
+    db.table("guard_setting_audit").insert({**key, "old_value": old_value, "new_value": new, "actor": actor},
                                            returning=ReturnMethod.minimal).execute()
-    return {**key, "value": new}
+    return {**key, "value": new, "old": old_value}
