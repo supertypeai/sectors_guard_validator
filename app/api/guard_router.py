@@ -10,7 +10,7 @@ from ..guard.core import WIB
 from ..guard.registry import LEGACY_SETTINGS, TARGETS
 from ..guard.report import send_report
 from ..guard.runner import run_due, run_target
-from ..guard.settings import SettingsStore
+from ..guard.settings import SettingsStore, save_setting
 
 guard_router = APIRouter()
 
@@ -96,6 +96,31 @@ def snooze(fp: str, body: Snooze):
     until = datetime.now(timezone.utc) + timedelta(days=body.days)
     return _update_finding(fp, {"muted_until": until.isoformat(), "snooze_reason": _need(body.note, "reason"),
                                 "ack_by": _need(body.actor, "actor"), "ack_at": _now()})
+
+
+class SettingChange(BaseModel):
+    actor: str
+    target: str
+    check: str
+    name: str
+    value: object
+
+
+@guard_router.put("/settings")
+def put_setting(body: SettingChange):
+    try:
+        return save_setting(get_supabase_client(), body.target, body.check, body.name, body.value,
+                            _need(body.actor, "actor"))
+    except KeyError as e:
+        raise HTTPException(404, f"unknown setting {e}")
+    except (TypeError, ValueError) as e:
+        raise HTTPException(422, str(e))
+
+
+@guard_router.get("/settings/audit")
+def settings_audit(limit: int = 50):
+    return {"changes": get_supabase_client().table("guard_setting_audit").select("*")
+            .order("at", desc=True).limit(min(limit, 500)).execute().data}
 
 
 @guard_router.post("/report")

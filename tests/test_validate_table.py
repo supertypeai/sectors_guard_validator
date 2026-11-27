@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from app.validators.idx_financial_validator import FetchError, IDXFinancialValidator
+from tests.fakes import FakeDB
 
 
 @pytest.fixture
@@ -13,6 +14,7 @@ def run(monkeypatch):
         stored.append(dict(results))
 
     monkeypatch.setattr(v, "_persist", fake_persist)
+    monkeypatch.setattr(v, "supabase", FakeDB())
     monkeypatch.setattr(v, "_create_validation_json_file", lambda r: None)
 
     async def go(table, df=None, exc=None):

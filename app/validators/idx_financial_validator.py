@@ -14,10 +14,10 @@ from ..checks.financial_identities import FCF_COLS, fcf_identity_violations
 from ..core.calendar import TradingCalendar, is_stale
 from ..core.fetch import fetch_table
 from ..core.persist import record_run
+from ..guard.settings import SettingsStore
 from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
 
-SGX_PRICE_LAG = 2
 EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
 
 
@@ -61,6 +61,7 @@ class IDXFinancialValidator(DataValidator):
         }
         # Cache for IDXIC reference data
         self._idxic_cache = None
+        self.settings = SettingsStore()
 
     @staticmethod
     def _compute_net_shares(price_transactions: list[dict]):
@@ -161,7 +162,7 @@ class IDXFinancialValidator(DataValidator):
             return await super().validate_table(table_name)
         
         try:
-            # Get table data with date filtering. Helper returns the applied start/end (may be defaulted)
+            self.settings = await asyncio.to_thread(SettingsStore.load, self.supabase)
             data, applied_start, applied_end = await self._fetch_table_data_with_filter(table_name, start_date, end_date)
             if data.empty and table_name not in EMPTY_OK_TABLES:
                 raise NoDataError(f"0 rows fetched for {table_name} in window {applied_start}..{applied_end}")
@@ -178,7 +179,8 @@ class IDXFinancialValidator(DataValidator):
                 "date_filter": {
                     "start_date": applied_start,
                     "end_date": applied_end
-                } if applied_start or applied_end else None
+                } if applied_start or applied_end else None,
+                "settings": self.settings.used,
             }
             
             if not data.empty:
@@ -1402,15 +1404,14 @@ class IDXFinancialValidator(DataValidator):
             data = data.copy()
             data['date'] = pd.to_datetime(data['date'], errors='coerce')
 
+            max_pct = self.settings.get("idx_daily_data", "price_move")["max_abs_pct"]
             for symbol in data['symbol'].unique():
                 symbol_data = data[data['symbol'] == symbol].sort_values('date')
                 if len(symbol_data) < 2:
                     continue  # Need at least 2 days of data
-                # Calculate daily price changes
                 symbol_data = symbol_data.copy()
                 symbol_data['price_pct_change'] = symbol_data['close'].pct_change() * 100
-                # Find days with >35% price change
-                extreme_pct_changes = symbol_data[symbol_data['price_pct_change'].abs() > 35]
+                extreme_pct_changes = symbol_data[symbol_data['price_pct_change'].abs() > max_pct]
                 if len(extreme_pct_changes) > 0:
                     for _, row in extreme_pct_changes.iterrows():
                         anomalies.append({
@@ -1620,6 +1621,7 @@ class IDXFinancialValidator(DataValidator):
         3) historical_financials: percent change per period checks
         """
         anomalies: List[Dict[str, Any]] = []
+        sgx_lag = self.settings.get("sgx_company_report", "staleness")["lag_days"]
         try:
             x = data.copy()
             print(f"ðŸ¢ [SGX Validator] Validating {len(x)} companies (top 50 by market cap)")
@@ -1716,11 +1718,11 @@ class IDXFinancialValidator(DataValidator):
                             "severity": "flagged"
                         })
                     else:
-                        if is_stale(latest_date, today_sg, TradingCalendar.for_market("SGX"), lag=SGX_PRICE_LAG):
+                        if is_stale(latest_date, today_sg, TradingCalendar.for_market("SGX"), lag=sgx_lag):
                             anomalies.append({
                                 "type": "staleness",
                                 "metric": "close.latest_date",
-                                "message": f"Latest close date {latest_date} is more than {SGX_PRICE_LAG} SGX trading days before {today_sg}",
+                                "message": f"Latest close date {latest_date} is more than {sgx_lag} SGX trading days before {today_sg}",
                                 "symbol": sym,
                                 "latest_close_date": latest_date.isoformat(),
                                 "today_sg": today_sg.isoformat(),
@@ -1801,6 +1803,8 @@ class IDXFinancialValidator(DataValidator):
         3. dividend_original must be >= 1 rupiah
         """
         anomalies = []
+        cfg = self.settings.get("idx_dividend", "yield")
+        max_yield, max_change = cfg["max_avg_yield"], cfg["max_yield_change"]
         try:
             # Work on a copy and normalize common alias column names that appear in different pipelines
             data = data.copy()
@@ -1898,7 +1902,7 @@ class IDXFinancialValidator(DataValidator):
                 if yield_this_year is not None:
                     yearly_yield.loc[this_year] = yield_this_year
 
-                high_yield_years = yearly_yield[yearly_yield >= 0.3]
+                high_yield_years = yearly_yield[yearly_yield >= max_yield]
                 if not high_yield_years.empty:
                     for year, avg_yield in high_yield_years.items():
                         anomalies.append({
@@ -1906,14 +1910,14 @@ class IDXFinancialValidator(DataValidator):
                             "symbol": symbol,
                             "year": int(year),
                             "average_yield": float(avg_yield),
-                            "message": f"symbol {symbol} year {year}: Average yield {avg_yield*100:.2f}% >= 30%",
+                            "message": f"symbol {symbol} year {year}: Average yield {avg_yield*100:.2f}% >= {max_yield*100:g}%",
                             "severity": "info"
                         })
                 yearly_yield_sorted = yearly_yield.sort_index()
                 
                 yearly_yield_change = yearly_yield_sorted.diff().abs()
                 
-                large_changes = yearly_yield_change[yearly_yield_change >= 0.1]
+                large_changes = yearly_yield_change[yearly_yield_change >= max_change]
                 if not large_changes.empty:
                     for year, change in large_changes.items():
                         anomalies.append({
@@ -1921,7 +1925,7 @@ class IDXFinancialValidator(DataValidator):
                             "symbol": symbol,
                             "year": int(year),
                             "yield_change": float(change),
-                            "message": f"symbol {symbol} year {year}: Yield change {change*100:.2f}% >= 10%",
+                            "message": f"symbol {symbol} year {year}: Yield change {change*100:.2f}% >= {max_change*100:g}%",
                             "severity": "info"
                         })
         except Exception as e:
@@ -2145,6 +2149,7 @@ class IDXFinancialValidator(DataValidator):
         the daily close, and detects duplicate and correction-document candidates.
         """
         anomalies = []
+        max_diff_pct = self.settings.get("idx_filings", "price_vs_close")["max_diff_pct"]
         
         try:
             # Ensure required columns for price validation
@@ -2468,7 +2473,7 @@ class IDXFinancialValidator(DataValidator):
                     price_diff_pct = abs(filing_price - daily_close) / daily_close * 100
                     # print(f"Ticker {ticker} on {filing_date}: filing price {filing_price}, daily close {daily_close}, diff% {price_diff_pct:.2f}%")
 
-                    if price_diff_pct >= 50.0:
+                    if price_diff_pct >= max_diff_pct:
                         filing_date_str = filing_date.strftime('%Y-%m-%d') if hasattr(filing_date, 'strftime') else str(filing_date)
                         filing_timestamp_str = filing['timestamp'].strftime('%Y-%m-%d %H:%M:%S') if hasattr(filing['timestamp'], 'strftime') else str(filing['timestamp'])
 
