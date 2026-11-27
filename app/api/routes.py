@@ -30,6 +30,7 @@ GUARD_VALIDATORS = {
 
 # TEMP: results still stored and shown in the UI, only the email is skipped
 NO_EMAIL_TABLES = {"sgx_filings"}
+MOVED_TO_GUARD = {"idx_combine_financials_annual", "idx_combine_financials_quarterly", "idx_dividend"}
 
 # In-memory cache for GitHub Actions responses to avoid rate limiting
 _LOCAL_CACHE = {}
@@ -321,6 +322,8 @@ async def run_validation(
     _: None = Depends(verify_bearer_token)
 ):
     """Run validation for a specific table with optional date filter"""
+    if table_name in MOVED_TO_GUARD:
+        raise HTTPException(status_code=404, detail=f"{table_name} is checked by the guard (/api/guard)")
     try:
         print(f"🔍 [API] Running validation for table: {table_name}")
         print(f"📅 [API] Date filter - Start: {start_date}, End: {end_date}")
@@ -862,28 +865,6 @@ async def get_table_validation_config(table_name: str, _: None = Depends(verify_
 
         # IDX table configurations (defaults)
         idx_configs = {
-            "idx_combine_financials_annual": {
-                "table_name": table_name,
-                "validation_type": "Financial Performance (Annual)",
-                "description": "Annual financial data validation",
-                "rules": {
-                    "extreme_change_threshold": 50,
-                    "metrics": ["revenue", "earnings", "total_assets", "total_equity", "operating_pnl"],
-                    "comparison_method": "year_over_year_percentage",
-                    "alert_condition": "absolute change >50% considering average trends"
-                }
-            },
-            "idx_combine_financials_quarterly": {
-                "table_name": table_name,
-                "validation_type": "Financial Performance (Quarterly)",
-                "description": "Quarterly financial data validation",
-                "rules": {
-                    "extreme_change_threshold": 50,
-                    "metrics": ["total_revenue", "earnings", "total_assets", "total_equity", "operating_pnl"],
-                    "comparison_method": "quarter_over_quarter_percentage",
-                    "alert_condition": "absolute change >50% considering average trends"
-                }
-            },
             "idx_financial_sheets_annual": {
                 "table_name": table_name,
                 "validation_type": "Financial Sheets (Annual)",
@@ -949,18 +930,6 @@ async def get_table_validation_config(table_name: str, _: None = Depends(verify_
                     "time_window": "last_7_days",
                     "metrics": ["close"],
                     "alert_condition": "close price change >35% in last 7 days"
-                }
-            },
-            "idx_dividend": {
-                "table_name": table_name,
-                "validation_type": "Dividend Yield Analysis",
-                "description": "Dividend yield and change validation",
-                "rules": {
-                    "high_yield_threshold": 30,
-                    "yield_change_threshold": 10,
-                    "min_dividend_original": 1,
-                    "metrics": ["yield", "dividend", "dividend_original"],
-                    "alert_condition": "average yield ≥30% or yield change ≥10% per year; dividend_original ≥ 1 rupiah"
                 }
             },
             "idx_upcoming_dividend": {

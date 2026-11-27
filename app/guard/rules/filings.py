@@ -22,7 +22,7 @@ def filing_price(data, ctx, s):
     loaded = max((d for _, d in px), default="")
     for f in data["filings"]:
         price, when = num(f.get("price")), wib_day(f.get("timestamp"))
-        if price is None or when is None or (floor and when < floor) or when.isoformat() > loaded:
+        if not price or when is None or (floor and when < floor) or when.isoformat() > loaded:
             continue
         for sym in f["symbol"] if isinstance(f["symbol"], list) else [f["symbol"]]:
             row, key = px.get((sym, when.isoformat())), dict(id=f["id"], symbol=sym, date=when.isoformat())
