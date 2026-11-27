@@ -6,6 +6,7 @@ from datetime import timedelta
 from ...core.severity import FAIL, INFO, WARN
 from ..core import Load, Rule, Setting
 from .common import day, group, hit, latest_by, num, rel_diff, tol
+from .completeness import DIVIDENDS
 
 REPORT = Load("idx_company_report", "symbol,latest_close_date,last_close_price,market_cap,dividend_ttm,yield_ttm,"
                                     "historical_valuation")
@@ -13,7 +14,6 @@ METRICS = Load("idx_calc_metrics_quarterly", "symbol,financials_latest_date,earn
                                              "yoy_quarter_earnings_growth,yoy_quarter_revenue_growth,der_mrq,dar_mrq")
 QUARTERS = Load("idx_combine_financials_quarterly", "symbol,date,earnings")
 DAILY = Load("idx_daily_data", "symbol,date", "date", days=10, scoped=False)
-DIVIDENDS = Load("idx_dividend", "symbol,date,dividend", "date", days=400, scoped=False)
 PEERS = Load("peers_data", "symbol,peers_data")
 SGX_REPORT = Load("sgx_company_report", "symbol,last_close_price")
 SGX_DAILY = Load("sgx_daily_data", "symbol,date,close", "date", days=10, scoped=False)

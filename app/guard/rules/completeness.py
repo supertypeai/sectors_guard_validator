@@ -176,7 +176,7 @@ def stale_quarters(data, ctx, s):
             yield hit(f"{sym}: no quarterly financials", symbol=sym)
             continue
         last = max(ds)
-        window = [d for d in ds if d >= last - timedelta(days=730)]
+        window = [d for d in ds if d >= ctx.today - timedelta(days=730)]
         if len(window) > 1 and all(d.month in (6, 12) for d in window):
             continue
         due = quarter_end_after(last)

@@ -44,11 +44,21 @@ def _run_check(target: str, check, ctx, db, s) -> tuple[dict, list[dict]]:
                    len(found) - len(kept)), kept
 
 
+def _upstream_chain(target) -> list[str]:
+    chain, todo = [], list(target.upstream)
+    while todo:
+        name = todo.pop(0)
+        if name not in chain:
+            chain.append(name)
+            todo += TARGETS[name].upstream
+    return chain
+
+
 def upstream_block(db, target, ctx) -> str | None:
     if ctx.full or not target.upstream:
         return None
     since = iso_z(ctx.now - timedelta(hours=UPSTREAM_HOURS))
-    for name in target.upstream:
+    for name in _upstream_chain(target):
         try:
             rows = (db.table("guard_run").select("status").eq("target", name).gte("started_at", since)
                     .not_.is_("finished_at", "null").order("id", desc=True).limit(1).execute().data)
@@ -76,7 +86,7 @@ async def run_target(db, target, now: datetime | None = None, store: bool = True
     errors = [f"{c['check_name']}: {c['error']}" for c in checks if c["status"] in (ERROR, NO_DATA)]
     result = {
         "table_name": target.name,
-        "status": "error" if errors else legacy_status(statuses.count(FAIL), statuses.count(WARN)),
+        "status": "skipped" if blocked else "error" if errors else legacy_status(statuses.count(FAIL), statuses.count(WARN)),
         "total_rows": sum(c["rows_scanned"] for c in checks),
         "anomalies": anomalies,
         "anomalies_count": sum(a["severity"] == FAIL for a in anomalies),

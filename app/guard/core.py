@@ -103,6 +103,8 @@ class Rule(Check):
 
     def run(self, ctx, db, s):
         data = {key: ctx.load(db, spec) for key, spec in self.loads.items()}
+        if any(not data[key] and not spec.empty_ok for key, spec in self.loads.items()):
+            return 0, []
         return sum(map(len, data.values())), list(self.find(data, ctx, s))
 
 

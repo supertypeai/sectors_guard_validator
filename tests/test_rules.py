@@ -73,7 +73,7 @@ def test_price_gap_fires_on_a_hole_unless_a_recent_suspension_covers_it():
     check = rule(market.IDX_RULES, "price_gap")
     assert found(check, data)
     assert not found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2026-09-30"}]})
-    assert found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2024-01-02"}]})
+    assert found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2026-09-02"}]})
     assert not found(check, {**data, "prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30))})
 
 
@@ -116,6 +116,9 @@ def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
     assert found(check, f(24e9))
     assert found(check, f(100, "2026-11-19T10:00:00+00:00"))
     assert not found(check, f(100, "2026-11-21T10:00:00+00:00"))
+    assert not found(check, f(100, "2026-11-24T10:00:00+00:00"))
+    px[0].update(close=None, low=None, high=None)
+    assert not found(check, f(100))
 
 
 REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price": 1000, "dividend_ttm": 50,
