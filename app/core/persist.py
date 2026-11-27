@@ -108,8 +108,11 @@ def record_run(db, result: dict) -> int | None:
             "settings": result.get("settings") or {},
         }).execute().data[0]["id"]
         if result.get("checks"):
-            db.table("guard_check_result").insert([{**c, "run_id": run_id} for c in result["checks"]],
-                                                   returning=ReturnMethod.minimal).execute()
+            try:
+                db.table("guard_check_result").insert([{**c, "run_id": run_id} for c in result["checks"]],
+                                                       returning=ReturnMethod.minimal).execute()
+            except Exception:
+                logger.exception("guard_check_result insert failed for %s", target)
 
         now = datetime.now(timezone.utc)
         p = plan(findings, _special(db, target, now), _active(db, target, run_id) if result.get("alert") else None, now)

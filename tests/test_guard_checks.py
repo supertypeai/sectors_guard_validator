@@ -1,10 +1,11 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
 from app.core.fingerprint import to_finding
+from app.guard import expected
 from app.guard.checks import CronHealth, Freshness
-from app.guard.core import Check, RunContext, Target
+from app.guard.core import Check, Expected, Load, Rule, RunContext, Target
 from app.guard.runner import run_target
 from tests.fakes import FakeDB
 
@@ -61,3 +62,17 @@ async def test_run_target_records_error_skip_and_configured_severity():
     assert {c["check_name"]: c["status"] for c in result["checks"]} == {"boom": "ERROR", "late": "WARN", "off": "SKIPPED"}
     assert result["status"] == "error" and [a["severity"] for a in result["anomalies"]] == ["WARN"]
     assert db.ops_for("guard_check_result", "insert")[0][0]["run_id"] == 7
+
+
+@pytest.mark.asyncio
+async def test_expected_findings_are_suppressed_and_empty_loads_are_no_data(monkeypatch):
+    monkeypatch.setattr(expected, "EXPECTED", (Expected("t", "rows", (("symbol", "OK.JK"),), "by design", "o",
+                                                        date(2099, 1, 1)),))
+    found = Rule("rows", {"r": Load("x", "symbol")}, lambda data, ctx, s: [
+        {"symbol": r["symbol"], "message": "m"} for r in data["r"]])
+    empty = Rule("empty", {"e": Load("y", "symbol")}, lambda data, ctx, s: [])
+    db = FakeDB(rows={"x": [{"symbol": "OK.JK"}]})
+    result = await run_target(db, Target("t", 1, "o", (), (found, empty)), store=False)
+    by = {c["check_name"]: c for c in result["checks"]}
+    assert (by["rows"]["status"], by["rows"]["suppressed"]) == ("PASS", 1)
+    assert by["empty"]["status"] == "NO_DATA" and result["status"] == "error"

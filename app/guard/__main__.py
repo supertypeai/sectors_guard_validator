@@ -15,7 +15,7 @@ async def main(args) -> int:
     if args.due:
         results = await run_due(db, now, store)
     else:
-        results = [await run_target(db, TARGETS[name], now, store) for name in args.targets]
+        results = [await run_target(db, TARGETS[name], now, store, full=args.sweep) for name in args.targets]
     for r in results:
         print(json.dumps({k: r[k] for k in ("table_name", "status", "checks", "anomalies")}, default=str, indent=2))
     return 1 if any(r["status"] == "error" for r in results) else 0
@@ -28,6 +28,7 @@ if __name__ == "__main__":
     p.add_argument("--due", action="store_true")
     p.add_argument("--at", help="ISO timestamp with offset, to replay a past moment")
     p.add_argument("--dry-run", action="store_true", help="run checks without storing results")
+    p.add_argument("--sweep", action="store_true", help="read each target's full sweep window")
     args = p.parse_args()
     unknown = [t for t in args.targets if t not in TARGETS]
     if unknown or not (args.due or args.targets):

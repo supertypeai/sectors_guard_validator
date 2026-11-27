@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import date, datetime, timezone
+import threading
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..core.calendar import TradingCalendar
-from ..core.severity import FAIL, WARN
+from ..core.fetch import fetch_table
+from ..core.severity import FAIL, INFO, WARN
 
 WIB = ZoneInfo("Asia/Jakarta")
+PASS, ERROR, NO_DATA, SKIPPED = "PASS", "ERROR", "NO_DATA", "SKIPPED"
 
 
 def parse_ts(value) -> datetime | None:
@@ -41,19 +44,61 @@ class Setting:
                 "min": self.min, "max": self.max, "choices": list(self.choices)}
 
 
-CHECK_COMMON = {"enabled": Setting(True), "severity": Setting(FAIL, choices=(FAIL, WARN))}
-
-
 class Check:
     name = "check"
+    SEVERITY = FAIL
     SETTINGS: dict = {}
+    loads: dict = {}
 
     @property
     def settings(self) -> dict:
-        return {**CHECK_COMMON, **self.SETTINGS}
+        return {"enabled": Setting(True), "severity": Setting(self.SEVERITY, choices=(FAIL, WARN, INFO)),
+                **self.SETTINGS}
+
+    @property
+    def windowed(self) -> bool:
+        return any(spec.days and spec.scoped for spec in self.loads.values())
 
     def run(self, ctx: "RunContext", db, s: dict) -> tuple[int, list[dict]]:
         raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class Load:
+    table: str
+    columns: str
+    date_column: str | None = None
+    days: int | None = None
+    sweep_days: int | None = None
+    since_year_start: bool = False
+    scoped: bool = True
+    filters: tuple = ()
+
+    def floor(self, ctx: "RunContext") -> date | None:
+        if self.since_year_start:
+            return date(ctx.today.year, 1, 1)
+        days = (self.sweep_days or self.days) if ctx.full else self.days
+        return ctx.today - timedelta(days=days) if days else None
+
+    def query(self, db, ctx: "RunContext"):
+        q = db.table(self.table).select(self.columns)
+        for op, col, val in self.filters:
+            q = getattr(q, op)(col, val)
+        if self.date_column:
+            q = q.lt(self.date_column, (ctx.today + timedelta(days=1)).isoformat())
+            if (floor := self.floor(ctx)) is not None:
+                q = q.gte(self.date_column, floor.isoformat())
+        return q
+
+
+class Rule(Check):
+    def __init__(self, name: str, loads: dict, find, severity: str = WARN, settings: dict | None = None):
+        self.name, self.loads, self.find = name, loads, find
+        self.SEVERITY, self.SETTINGS = severity, settings or {}
+
+    def run(self, ctx, db, s):
+        data = {key: ctx.load(db, spec) for key, spec in self.loads.items()}
+        return sum(map(len, data.values())), list(self.find(data, ctx, s))
 
 
 @dataclass(frozen=True)
@@ -64,11 +109,34 @@ class Target:
     hours_wib: tuple
     checks: tuple
     description: str = ""
+    weekdays: tuple = ()
+    upstream: tuple = ()
+
+    @property
+    def windowed(self) -> bool:
+        return any(c.windowed for c in self.checks)
+
+
+@dataclass(frozen=True)
+class Expected:
+    target: str
+    check: str
+    match: tuple
+    reason: str
+    owner: str
+    expires: date
+
+    def covers(self, target: str, check: str, finding: dict, today: date) -> bool:
+        return ((self.target, self.check) == (target, check) and today <= self.expires
+                and all(finding.get(k) == v for k, v in self.match))
 
 
 @dataclass(frozen=True)
 class RunContext:
     now: datetime
+    full: bool = False
+    cache: dict = field(default_factory=dict, compare=False, repr=False)
+    lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     @property
     def local(self) -> datetime:
@@ -81,3 +149,16 @@ class RunContext:
     @staticmethod
     def calendar(market: str) -> TradingCalendar:
         return TradingCalendar.for_market(market)
+
+    def load(self, db, spec: Load) -> list[dict]:
+        with self.lock:
+            slot = self.cache.setdefault(spec, {"lock": threading.Lock()})
+        with slot["lock"]:
+            if "rows" not in slot and "error" not in slot:
+                try:
+                    slot["rows"] = fetch_table(lambda: spec.query(db, self), spec.table)
+                except Exception as e:
+                    slot["error"] = e
+            if "error" in slot:
+                raise slot["error"]
+            return slot["rows"]

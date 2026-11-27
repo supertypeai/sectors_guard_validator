@@ -5,6 +5,7 @@ import os
 import time
 from datetime import datetime
 
+import boto3
 import httpx
 from postgrest.types import ReturnMethod
 
@@ -19,8 +20,8 @@ RETRIES = 3
 def post(text: str, report: dict | None = None) -> bool:
     url = os.getenv("ALERT_WEBHOOK_URL")
     if not url:
-        logger.warning("ALERT_WEBHOOK_URL not set; alert not sent")
-        return False
+        logger.warning("ALERT_WEBHOOK_URL not set; trying email")
+        return _email(text)
     payload = {"text": text, **({"report": report} if report else {})}
     for attempt in range(RETRIES):
         try:
@@ -30,7 +31,22 @@ def post(text: str, report: dict | None = None) -> bool:
             logger.warning("alert webhook attempt %d failed", attempt + 1, exc_info=True)
             if attempt < RETRIES - 1:
                 time.sleep(2 ** attempt)
-    return False
+    return _email(text)
+
+
+def _email(text: str) -> bool:
+    to = [e.strip() for e in os.getenv("DEFAULT_EMAIL_RECIPIENTS", "").split(",") if e.strip()]
+    sender = os.getenv("DEFAULT_FROM_EMAIL")
+    if not (to and sender):
+        return False
+    try:
+        boto3.client("ses", region_name=os.getenv("AWS_REGION")).send_email(
+            Source=sender, Destination={"ToAddresses": to},
+            Message={"Subject": {"Data": text.splitlines()[0][:150]}, "Body": {"Text": {"Data": text}}})
+        return True
+    except Exception:
+        logger.exception("alert email fallback failed")
+        return False
 
 
 def notify(db, target: str, findings: list[dict], owner: str | None = None) -> None:

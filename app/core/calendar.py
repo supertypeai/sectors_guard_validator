@@ -28,6 +28,9 @@ class TradingCalendar:
     def last_trading_day(self, d: date) -> date:
         return d if self.is_trading_day(d) else self.previous_trading_day(d)
 
+    def trading_days_between(self, a: date, b: date) -> int:
+        return sum(self.is_trading_day(a + timedelta(days=i)) for i in range(1, (b - a).days))
+
     def trading_days_back(self, d: date, n: int) -> date:
         for _ in range(n):
             d = self.previous_trading_day(d)

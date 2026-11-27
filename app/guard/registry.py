@@ -33,5 +33,6 @@ def specs() -> dict:
     return out
 
 
-def due(hour_wib: int) -> list:
-    return [t for t in TARGETS.values() if hour_wib in t.hours_wib]
+def due(hour_wib: int, weekday: int | None = None) -> list:
+    return [t for t in TARGETS.values() if hour_wib in t.hours_wib
+            and (weekday is None or not t.weekdays or weekday in t.weekdays)]

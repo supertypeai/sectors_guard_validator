@@ -136,7 +136,7 @@ def _now() -> str:
 def manifest():
     store = SettingsStore.load(get_supabase_client())
     targets = [{"name": t.name, "tier": t.tier, "owner": t.owner, "hours_wib": list(t.hours_wib),
-                "description": t.description,
+                "weekdays": list(t.weekdays), "upstream": list(t.upstream), "description": t.description,
                 "checks": [{"name": c.name, "settings": _settings_view(store, t.name, c.name, c.settings)}
                            for c in t.checks]}
                for t in TARGETS.values()]

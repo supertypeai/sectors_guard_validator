@@ -31,6 +31,17 @@ ORDER_KEYS = {
     "sgx_reit_performance": ("symbol", "financial_year"),
     "sgx_reit_property_transaction": ("symbol", "financial_year", "transaction_type", "property_name"),
     "sgx_periodic_financial": ("symbol", "date"),
+    "idx_company_report": ("symbol",),
+    "idx_calc_metrics_quarterly": ("symbol",),
+    "peers_data": ("symbol",),
+    "idx_financials_annual": ("symbol", "date"),
+    "idx_manual_input": ("symbol", "financial_year"),
+    "idx_suspension": ("symbol", "suspension_date"),
+    "idx_one_percent_ownership": ("symbol", "date", "investor_name"),
+    "idx_shareholders_composition": ("symbol", "date"),
+    "idx_institution_transactions": ("symbol", "date"),
+    "sgx_daily_data": ("symbol", "date"),
+    "sgx_stock_split": ("symbol", "date"),
 }
 
 

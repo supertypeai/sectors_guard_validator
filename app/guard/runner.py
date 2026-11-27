@@ -1,41 +1,78 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from ..core.persist import record_run
 from ..core.severity import FAIL, WARN, legacy_status
-from .core import WIB, RunContext
-from .registry import due
+from .core import ERROR, NO_DATA, PASS, SKIPPED, WIB, RunContext, iso_z
+from .expected import is_expected
+from .registry import TARGETS, due
 from .report import send_report
 from .settings import SettingsStore
 
+logger = logging.getLogger(__name__)
+UPSTREAM_HOURS = 26
+SWEEP_WEEKDAY, SWEEP_HOUR_WIB = 6, 3
+REPORT_HOUR_WIB = 9
 
-def _run_check(check, ctx, db, s) -> tuple[dict, list[dict]]:
+
+def _ms(t0: float) -> int:
+    return int((time.perf_counter() - t0) * 1000)
+
+
+def _result(name: str, status: str, rows: int = 0, ms: int = 0, error: str | None = None, suppressed: int = 0) -> dict:
+    return {"check_name": name, "status": status, "rows_scanned": rows, "duration_ms": ms,
+            "error": error, "suppressed": suppressed}
+
+
+def _run_check(target: str, check, ctx, db, s) -> tuple[dict, list[dict]]:
     if not s["enabled"]:
-        return {"check_name": check.name, "status": "SKIPPED", "rows_scanned": 0, "duration_ms": 0, "error": None}, []
+        return _result(check.name, SKIPPED), []
     t0 = time.perf_counter()
     try:
         rows, found = check.run(ctx, db, s)
-        status, error = (s["severity"] if found else "PASS"), None
     except Exception as e:
-        rows, found, status, error = 0, [], "ERROR", f"{type(e).__name__}: {e}"[:1000]
-    return ({"check_name": check.name, "status": status, "rows_scanned": rows,
-             "duration_ms": int((time.perf_counter() - t0) * 1000), "error": error},
-            [{**f, "severity": s["severity"]} for f in found])
+        return _result(check.name, ERROR, ms=_ms(t0), error=f"{type(e).__name__}: {e}"[:1000]), []
+    kept = [{"type": check.name, **f, "severity": s["severity"]} for f in found
+            if not is_expected(target, check.name, f, ctx.today)]
+    status = NO_DATA if not rows else (s["severity"] if kept else PASS)
+    return _result(check.name, status, rows, _ms(t0), None if rows else "no rows scanned",
+                   len(found) - len(kept)), kept
 
 
-async def run_target(db, target, now: datetime | None = None, store: bool = True) -> dict:
-    ctx = RunContext(now or datetime.now(timezone.utc))
+def upstream_block(db, target, ctx) -> str | None:
+    if ctx.full or not target.upstream:
+        return None
+    since = iso_z(ctx.now - timedelta(hours=UPSTREAM_HOURS))
+    for name in target.upstream:
+        try:
+            rows = (db.table("guard_run").select("status").eq("target", name).gte("started_at", since)
+                    .not_.is_("finished_at", "null").order("id", desc=True).limit(1).execute().data)
+        except Exception:
+            logger.warning("upstream status for %s unavailable", name, exc_info=True)
+            continue
+        if rows and rows[0]["status"] in (FAIL, ERROR):
+            return f"upstream {name} is {rows[0]['status']}"
+    return None
+
+
+async def run_target(db, target, now: datetime | None = None, store: bool = True, full: bool = False) -> dict:
+    ctx = RunContext(now or datetime.now(timezone.utc), full)
+    blocked = await asyncio.to_thread(upstream_block, db, target, ctx)
     settings = await asyncio.to_thread(SettingsStore.load, db)
-    pairs = await asyncio.gather(*(
-        asyncio.to_thread(_run_check, c, ctx, db, settings.resolve(target.name, c.name, c.settings))
-        for c in target.checks))
+    if blocked:
+        pairs = [(_result(c.name, SKIPPED, error=blocked), []) for c in target.checks]
+    else:
+        pairs = await asyncio.gather(*(
+            asyncio.to_thread(_run_check, target.name, c, ctx, db, settings.resolve(target.name, c.name, c.settings))
+            for c in target.checks))
     checks = [c for c, _ in pairs]
     anomalies = [a for _, found in pairs for a in found]
     statuses = [c["status"] for c in checks]
-    errors = [f"{c['check_name']}: {c['error']}" for c in checks if c["status"] == "ERROR"]
+    errors = [f"{c['check_name']}: {c['error']}" for c in checks if c["status"] in (ERROR, NO_DATA)]
     result = {
         "table_name": target.name,
         "status": "error" if errors else legacy_status(statuses.count(FAIL), statuses.count(WARN)),
@@ -47,22 +84,24 @@ async def run_target(db, target, now: datetime | None = None, store: bool = True
         "checks": checks,
         "settings": settings.used,
         "error": "; ".join(errors) or None,
-        "full_scan": True,
+        "full_scan": not blocked and (full or not target.windowed),
         "alert": True,
         "owner": target.owner,
+        "blocked": blocked,
     }
-    if store:
+    if store and not blocked:
         await asyncio.to_thread(record_run, db, result)
     return result
 
 
-REPORT_HOUR_WIB = 9
-
-
 async def run_due(db, now: datetime | None = None, store: bool = True) -> list[dict]:
     now = now or datetime.now(timezone.utc)
-    hour = now.astimezone(WIB).hour
-    results = [await run_target(db, t, now, store) for t in due(hour)]
-    if store and hour == REPORT_HOUR_WIB:
+    local = now.astimezone(WIB)
+    targets = due(local.hour, local.weekday())
+    sweep = local.weekday() == SWEEP_WEEKDAY and local.hour == SWEEP_HOUR_WIB
+    if sweep:
+        targets += [t for t in TARGETS.values() if t.windowed and t not in targets]
+    results = [await run_target(db, t, now, store, full=sweep and t.windowed) for t in targets]
+    if store and local.hour == REPORT_HOUR_WIB:
         await asyncio.to_thread(send_report, db, now)
     return results
