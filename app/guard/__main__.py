@@ -11,10 +11,11 @@ from .runner import run_due, run_target
 async def main(args) -> int:
     db = get_supabase_client()
     now = datetime.fromisoformat(args.at) if args.at else None
+    store = not args.dry_run
     if args.due:
-        results = await run_due(db, now)
+        results = await run_due(db, now, store)
     else:
-        results = [await run_target(db, TARGETS[name], now, store=not args.dry_run) for name in args.targets]
+        results = [await run_target(db, TARGETS[name], now, store) for name in args.targets]
     for r in results:
         print(json.dumps({k: r[k] for k in ("table_name", "status", "checks", "anomalies")}, default=str, indent=2))
     return 1 if any(r["status"] == "error" for r in results) else 0

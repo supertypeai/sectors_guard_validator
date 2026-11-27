@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Callable
 
 REQUEST = 10_000
+MIN_SERVER_CAP = 1_000
 
 ORDER_KEYS = {
     "idx_combine_financials_annual": ("symbol", "date"),
@@ -45,13 +46,10 @@ def fetch_all(build: Callable[[], object], order: tuple = ()) -> list[dict]:
         return build().execute().data or []
     rows: list[dict] = []
     while True:
-        q = build()
-        for col in order:
-            q = q.order(col)
-        part = q.range(len(rows), len(rows) + REQUEST).execute().data or []
-        if not part:
-            return rows
+        part = build().order(",".join(order)).range(len(rows), len(rows) + REQUEST).execute().data or []
         rows.extend(part)
+        if len(part) < MIN_SERVER_CAP:
+            return rows
 
 
 def fetch_table(build: Callable[[], object], table: str) -> list[dict]:

@@ -57,13 +57,19 @@ class FreshVsSource(Check):
                           f"(source {self.source} at {src}, allowed {s['max_rows_behind']})")]
 
 
+CRON_WINDOW_DAYS = 30
+
+
 class CronHealth(Check):
     name = "pg_cron"
     SETTINGS = {"grace_minutes": Setting(60, 0, 1440)}
 
     def run(self, ctx, db, s):
         jobs = db.rpc("guard_cron_status", {}).execute().data or []
+        if not jobs:
+            raise RuntimeError("guard_cron_status returned no jobs")
         grace = timedelta(minutes=s["grace_minutes"])
+        window_start = ctx.now - timedelta(days=CRON_WINDOW_DAYS)
         out = []
         for j in jobs:
             if not j.get("active"):
@@ -78,6 +84,8 @@ class CronHealth(Check):
                 continue
             ref = (ctx.now - grace).astimezone(ZoneInfo(j.get("tz") or "GMT"))
             due = croniter(j["schedule"], ref).get_prev(datetime)
+            if last is None and due < window_start:
+                continue
             if last is None or last < due:
                 out.append({"type": "cron.no_recent_run", "id": j["jobid"],
                             "message": f"{label} ({j['schedule']}): last run {last or 'not in the last 30 days'}, "

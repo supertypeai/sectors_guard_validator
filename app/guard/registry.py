@@ -9,7 +9,7 @@ TARGETS = {t.name: t for t in (
         Freshness("index_daily_data"),
         Freshness("sgx_daily_data", market="SGX", lag_days=2),
     ), "Today's prices are in by 21:00 WIB on trading days"),
-    Target("derived_freshness", 2, "data-pipeline", (22,), (
+    Target("derived_freshness", 2, "data-pipeline", (5,), (
         FreshVsSource("idx_calc_metrics_daily", "latest_close_date", "idx_daily_data"),
         FreshVsSource("idx_company_report", "latest_close_date", "idx_daily_data"),
         FreshVsSource("idx_calc_metrics_quarterly", "financials_latest_date", "idx_combine_financials_quarterly",
