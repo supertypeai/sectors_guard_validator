@@ -236,6 +236,14 @@ def changes(since: str | None = None, hours: int = 24):
     return views.changes(get_supabase_client(), start, _now())
 
 
+@guard_router.get("/inbox")
+def inbox(box: str = "new", mine: str | None = None, q: str = "", limit: int = 50, offset: int = 0):
+    if box not in views.BOXES:
+        raise HTTPException(422, f"box must be one of {list(views.BOXES)}")
+    offset, limit = _page(limit, offset)
+    return views.inbox(get_supabase_client(), box, mine, q, limit, offset, _now())
+
+
 @guard_router.get("/targets/{target}/health")
 def target_health(target: str):
     return _guarded(views.target_health, get_supabase_client(), target, _now())

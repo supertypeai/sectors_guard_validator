@@ -23,6 +23,27 @@ def test_bulk_snooze_updates_once_and_logs_one_event(client, auth_header, monkey
     assert event["detail"]["via"] == "ui"
 
 
+def test_inbox_threads_reports_into_boxes(client, auth_header, monkeypatch):
+    base = {"target": "general", "key": {}, "period": None, "severity": "WARN", "first_seen": "2026-11-20T00:00:00+00:00",
+            "muted_until": None, "snooze_reason": None, "ack_by": None, "ack_at": None, "ack_note": None,
+            "resolved_at": None}
+    findings = [{**base, "fingerprint": "a", "state": "open", "message": "BBCA volume 10x"},
+                {**base, "fingerprint": "b", "state": "acknowledged", "message": "TLKM dividend", "ack_by": "Budi"}]
+    log = [{"id": 1, "at": "2026-11-20T00:00:00+00:00", "actor": "Ana", "action": "report", "summary": "",
+            "detail": {"details": "seen on the stock page", "via": "mcp"}, "fingerprints": ["a"]},
+           {"id": 2, "at": "2026-11-21T00:00:00+00:00", "actor": "Budi", "action": "comment", "summary": "",
+            "detail": {"text": "checking"}, "fingerprints": ["a"]}]
+    db = FakeDB(rows={"guard_finding": findings, "guard_event": log})
+    monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
+    get = lambda **p: client.get("/api/guard/inbox", params=p, headers=auth_header).json()
+    r = get(box="new")
+    [item] = r["items"]
+    assert (item["reporter"], item["via"], item["comments"]) == ("Ana", "mcp", 1)
+    assert item["last_activity"]["actor"] == "Budi" and r["counts"]["in_progress"] == 1
+    assert [i["fingerprint"] for i in get(box="all", mine="budi")["items"]] == ["b"]
+    assert client.get("/api/guard/inbox", params={"box": "x"}, headers=auth_header).status_code == 422
+
+
 def test_next_runs_respect_hours_and_weekdays():
     sunday_23_wib = datetime(2026, 11, 29, 16, 0, tzinfo=timezone.utc)
     slots = {s["at"][11:13]: s["targets"] for s in views.next_runs(sunday_23_wib, 8)}

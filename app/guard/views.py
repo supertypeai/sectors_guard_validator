@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from ..core.fetch import fetch_all, or_filter
 from ..core.severity import FAIL, INFO, WARN
 from .core import WIB, iso_z, parse_ts
-from .lifecycle import ACTIVE
+from .lifecycle import ACTIVE, REPORTED
 from .registry import TARGETS, due
 
 IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -252,3 +252,55 @@ def target_health(db, target: str, now: datetime) -> dict:
         "recent_activity": [{**{k: e[k] for k in ("id", "at", "actor", "action", "check_name", "summary")},
                              "via": (e.get("detail") or {}).get("via", "ui")} for e in log],
     }
+
+
+BOXES = ("new", "in_progress", "snoozed", "done", "all")
+INBOX_COLS = ("fingerprint,target,key,period,severity,state,message,first_seen,muted_until,snooze_reason,ack_by,ack_at,"
+              "ack_note,resolved_at")
+
+
+def box_of(r: dict, now: datetime) -> str:
+    if r["state"] == "resolved":
+        return "done"
+    if (until := parse_ts(r.get("muted_until"))) and until > now:
+        return "snoozed"
+    return "in_progress" if r["state"] == "acknowledged" else "new"
+
+
+def _threads(db, fps: list[str]) -> dict:
+    out = defaultdict(list)
+    for i in range(0, len(fps), 100):
+        rows = (db.table("guard_event").select("id,at,actor,action,summary,detail,fingerprints")
+                .ov("fingerprints", fps[i:i + 100]).order("id").limit(5000).execute().data or [])
+        for e in rows:
+            for fp in e["fingerprints"]:
+                out[fp].append(e)
+    return out
+
+
+def _thread_meta(log: list[dict]) -> dict:
+    first = next((e for e in log if e["action"] == "report"), None)
+    last = log[-1] if log else None
+    return {
+        "reporter": first and first["actor"], "via": first and (first.get("detail") or {}).get("via", "ui"),
+        "details": first and (first.get("detail") or {}).get("details", ""),
+        "comments": sum(e["action"] == "comment" for e in log),
+        "last_activity": last and {"at": last["at"], "actor": last["actor"], "action": last["action"],
+                                   "via": (last.get("detail") or {}).get("via", "ui")},
+    }
+
+
+def inbox(db, box: str, mine: str | None, q: str, limit: int, offset: int, now: datetime) -> dict:
+    rows = fetch_all(lambda: db.table("guard_finding").select(INBOX_COLS).eq("check_name", REPORTED),
+                     order=("first_seen.desc", "fingerprint"))
+    threads = _threads(db, [r["fingerprint"] for r in rows])
+    items = [{**r, **_thread_meta(threads.get(r["fingerprint"], [])), "box": box_of(r, now)} for r in rows]
+    if mine := (mine or "").strip().casefold():
+        items = [i for i in items if mine in ((i["reporter"] or "").casefold(), (i["ack_by"] or "").casefold())]
+    if q := q.strip().casefold():
+        items = [i for i in items if q in " ".join(map(str, (i["message"], i["details"], i["target"], i["key"]))).casefold()]
+    counts = Counter(i["box"] for i in items)
+    shown = [i for i in items if box in ("all", i["box"])]
+    shown.sort(key=lambda i: (i["last_activity"] or {}).get("at") or i["first_seen"], reverse=True)
+    return {"items": shown[offset:offset + limit], "total": len(shown),
+            "counts": {b: counts.get(b, 0) for b in BOXES if b != "all"} | {"all": len(items)}}

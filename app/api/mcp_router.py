@@ -30,7 +30,9 @@ triage_queue or guard_overview. Read before you act: get_finding shows notes, hi
 for the same symbol; query_source pulls the underlying rows a check read so you can verify a finding.
 
 Act: update_findings / update_findings_matching (ack, snooze with a reason, resolve, reopen). Every write returns an \
-event_id; undo_action reverts it if nothing changed since. Report problems you notice yourself with report_issue. \
+event_id; undo_action reverts it if nothing changed since. Whenever you or the person you work with notice data that \
+looks wrong, offer to file it with report_issue (include the symbol, period and evidence); reports land in the team \
+inbox, which you can read and work with the inbox tool. \
 Leave context for whoever comes next with add_comment on the finding or target: what you checked, what you concluded, \
 what is still open. Writes are shared team state: pass the name of the person you act for as actor, and confirm with \
 them before bulk changes, exceptions or settings changes. Running checks is not available here."""
@@ -66,6 +68,15 @@ class Findings(Scope):
 class Since(BaseModel):
     since: str | None = Field(None, description="ISO timestamp; use next_since from the previous call to continue")
     hours: int = Field(24, ge=1, le=720, description="Used when since is omitted")
+
+
+class Inbox(BaseModel):
+    box: Literal["new", "in_progress", "snoozed", "done", "all"] = Field(
+        "new", description="new = nobody has taken it; in_progress = acknowledged, ack_by is who took it")
+    mine: str | None = Field(None, description="A person's name: only issues they reported or took")
+    q: str = Field("", description="Matches message, details, target or key")
+    limit: int = Field(20, ge=1, le=100)
+    offset: int = Field(0, ge=0)
 
 
 class Triage(BaseModel):
@@ -263,6 +274,11 @@ TOOLS = {t.name: t for t in (
          "off. Start every session here.", Since, lambda a: gr.changes(a.since, a.hours)),
     Tool("triage_queue", "What needs attention now, most severe first: attention groups with sample findings, "
          "states and Claude's notes. Use it to decide what to look at.", Triage, _triage),
+    Tool("inbox", "The team inbox of reported issues (from report_issue or the app), most recently active first. "
+         "Each item has who reported it and whether via Claude, its details, comment count, the last activity and "
+         "who took it (ack_by). Take an item with update_findings action=ack (note = what you will do), close it with "
+         "action=resolve, and add_comment along the way.", Inbox,
+         lambda a: gr.inbox(a.box, a.mine, a.q, a.limit, a.offset)),
     Tool("guard_overview", "Overall status (red/amber/green), attention KPIs, per-target last run and open counts, "
          "exception counts and the next 24 h of scheduled runs.", NoArgs, lambda a: gr.overview()),
     Tool("list_finding_groups", "Finding counts per target/check (or per target) for a view and filters, plus per-view "
@@ -309,8 +325,8 @@ TOOLS = {t.name: t for t in (
          "you found, what's left. Shows in the finding's history and in whats_changed.", Comment,
          lambda a: gr.add_comment(gr.CommentIn(actor=a.actor, text=a.text, fingerprint=a.fingerprint,
                                                target=a.target, check=a.check)), read_only=False),
-    Tool("report_issue", "File a problem you noticed that no check caught. It becomes an open finding (check "
-         "'reported') in the same queue, is never auto-resolved, and repeat reports with the same key collapse into "
+    Tool("report_issue", "File a problem you noticed that no check caught. It lands in the team inbox as an open "
+         "finding (check 'reported'), is never auto-resolved, and repeat reports with the same key collapse into "
          "one (extra details become a comment).", Report,
          lambda a: gr.report_issue(gr.ReportIn(actor=a.actor, target=a.target, message=a.message,
                                                severity=a.severity, key=a.key, period=a.period, details=a.details)),
@@ -367,6 +383,13 @@ PROMPTS = {p.name: p for p in (
            "groups sample findings and check list_checks settings. Separate real problems from threshold noise and "
            "propose specific change_setting or add_exception changes with the expected effect (use "
            "preview_exception). Don't apply anything until I confirm."),
+    Prompt("work_inbox", "Work the inbox", "Go through reported issues and move each one forward",
+           "Go through the Sectors Guard inbox. 1) inbox box='new', and inbox box='in_progress' to see what others "
+           "already took. 2) For each new item: get_finding for its history and comments, verify against the data "
+           "with query_source where a table is involved, and check related findings. 3) Tell me per item: is it real, "
+           "already covered by a check, or a duplicate, and what you propose (take it, resolve with a reason, ask the "
+           "reporter something). 4) Only after my go-ahead: update_findings ack (to take it) or resolve, and "
+           "add_comment with what you found so the reporter sees it."),
     Prompt("handoff", "Write a handoff", "Leave context for the next person or agent",
            "Summarise what we did in Sectors Guard this session (list_activity via='mcp' since we started, plus what "
            "we discussed). For each target or finding still in progress, add_comment with the current status, what "
