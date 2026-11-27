@@ -54,6 +54,17 @@ Dashboard API (prefix `/api/dashboard`)
 - GET `/stats` → high-level stats
 - GET `/charts/validation-trends` → series for charts
 
+## MCP server
+`POST /mcp` speaks the Model Context Protocol (streamable HTTP, JSON responses, no sessions), behind the same bearer token as the API. Connect Claude Code with:
+
+```bash
+claude mcp add --transport http sectors-guard https://sectors-guard-validator.fly.dev/mcp \
+  --header "Authorization: Bearer $BACKEND_API_TOKEN"
+```
+
+Read tools: `guard_overview`, `list_finding_groups`, `list_findings`, `get_finding`, `list_runs`, `get_run`, `list_checks`, `list_exceptions`, `preview_exception`, `list_activity`.
+Write tools: `update_findings` (ack/snooze/resolve/reopen), `add_exception`, `delete_exception`, `change_setting`, `label_note`. Each takes `actor`, logged in Activity as `<actor> via Claude`. Running checks is not exposed.
+
 ## Local development
 1) Create and populate `.env` with the variables above.
 2) Install deps:
