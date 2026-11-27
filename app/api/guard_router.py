@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 
 from ..database.connection import get_supabase_client
+from ..guard import layer2
 from ..guard.core import WIB
 from ..guard.registry import LEGACY_SETTINGS, TARGETS
 from ..guard.report import send_report
@@ -71,10 +72,33 @@ def _update_finding(fp: str, values: dict) -> dict:
 
 @guard_router.get("/findings")
 def findings(target: str | None = None, state: str = "open,regressed,acknowledged", limit: int = 200, offset: int = 0):
-    q = get_supabase_client().table("guard_finding").select(FINDING_COLS).in_("state", state.split(","))
+    db = get_supabase_client()
+    q = db.table("guard_finding").select(FINDING_COLS).in_("state", state.split(","))
     if target:
         q = q.eq("target", target)
-    return {"findings": q.order("last_seen", desc=True).range(offset, offset + min(limit, 1000)).execute().data}
+    rows = q.order("last_seen", desc=True).range(offset, offset + min(limit, 1000)).execute().data or []
+    try:
+        notes = layer2.latest_notes(db, [f["fingerprint"] for f in rows])
+    except Exception:
+        notes = {}
+    return {"findings": [{**f, "note": notes.get(f["fingerprint"])} for f in rows]}
+
+
+class Review(BaseModel):
+    actor: str
+    label: str
+
+
+@guard_router.post("/notes/{note_id}/review")
+def review_note(note_id: int, body: Review):
+    if body.label not in layer2.LABELS:
+        raise HTTPException(422, f"label must be one of {list(layer2.LABELS)}")
+    rows = (get_supabase_client().table("guard_note")
+            .update({"reviewed_label": body.label, "reviewed_by": _need(body.actor, "actor"), "reviewed_at": _now()})
+            .eq("id", note_id).execute().data)
+    if not rows:
+        raise HTTPException(404, "note not found")
+    return rows[0]
 
 
 @guard_router.post("/findings/{fp}/ack")

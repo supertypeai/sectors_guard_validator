@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from ..core.fetch import fetch_all, or_filter
 from ..core.severity import FAIL
 from .alerts import post
-from .core import iso_z, parse_ts
+from .core import PASS, WIB, iso_z, parse_ts
+from .expected import expiring
+from .layer2 import TARGET as LAYER2
 from .lifecycle import ACTIVE
 
+logger = logging.getLogger(__name__)
 FINDING_COLS = "fingerprint,target,check_name,severity,state,message,first_seen,muted_until"
 
 
@@ -18,9 +22,11 @@ def build(db, now: datetime | None = None) -> dict:
     def findings():
         return db.table("guard_finding")
 
-    runs = fetch_all(lambda: db.table("guard_run").select("id,target,status,finished_at").gte("started_at", week),
-                     order=("id",))
-    finished = [r for r in runs if r["finished_at"] and parse_ts(r["finished_at"]) > now - timedelta(days=1)]
+    all_runs = fetch_all(lambda: db.table("guard_run").select("id,target,status,finished_at,error")
+                         .gte("started_at", week), order=("id",))
+    recent = [r for r in all_runs if r["finished_at"] and parse_ts(r["finished_at"]) > now - timedelta(days=1)]
+    runs = [r for r in all_runs if r["target"] != LAYER2]
+    finished = [r for r in recent if r["target"] != LAYER2]
     urgent = fetch_all(lambda: or_filter(
         findings().select(FINDING_COLS).eq("severity", FAIL).in_("state", ["open", "regressed"]),
         f"state.eq.regressed,first_seen.gt.{day}"), order=("fingerprint",))
@@ -43,7 +49,35 @@ def build(db, now: datetime | None = None) -> dict:
                               .eq("delivered", False).gte("sent_at", day).execute().data or [],
         "setting_changes": db.table("guard_setting_audit").select("target,check_name,name,old_value,new_value,actor,at")
                            .gte("at", day).order("at", desc=True).execute().data or [],
+        **_notes_section(db, [r for r in recent if r["target"] == LAYER2], day, week),
+        "expected_expiring": [f"{e.target}/{e.check} {dict(e.match)} until {e.expires}"
+                              for e in expiring(now.astimezone(WIB).date())],
     }
+
+
+def _layer2(db, runs: list, since: str) -> dict:
+    last = runs[-1] if runs else None
+    if last is None or last["status"] != PASS:
+        return {"ok": False, "error": (last or {}).get("error") or "no run in 26h"}
+    notes = fetch_all(lambda: db.table("guard_note").select("id,fingerprint,label,explanation").gte("created_at", since),
+                      order=("id",))
+    return {"ok": True, "labels": dict(Counter(n["label"] for n in notes)),
+            "needs_person": [n for n in notes if n["label"] == "needs_person"][:10]}
+
+
+def _agreement(db, since: str) -> dict:
+    rows = fetch_all(lambda: db.table("guard_note").select("id,label,reviewed_label").gte("reviewed_at", since),
+                     order=("id",))
+    return {"agreed": sum(r["label"] == r["reviewed_label"] for r in rows), "reviewed": len(rows)}
+
+
+def _notes_section(db, runs: list, day: str, week: str) -> dict:
+    try:
+        return {"layer2": _layer2(db, runs, day), "agreement": _agreement(db, week)}
+    except Exception as e:
+        logger.warning("guard_note unavailable", exc_info=True)
+        return {"layer2": {"ok": False, "error": f"notes unavailable: {type(e).__name__}"},
+                "agreement": {"agreed": 0, "reviewed": 0}}
 
 
 def to_text(r: dict) -> str:
@@ -59,6 +93,15 @@ def to_text(r: dict) -> str:
     lines.append(f"Open > 14 days: {r['older_than_14d']}; snoozes expiring this week: {len(r['snoozes_expiring'])}")
     lines += [f"Setting {c['target']}/{c['check_name']}.{c['name']}: {c['old_value']} -> {c['new_value']} by {c['actor']}"
               for c in r["setting_changes"]]
+    l2, agree = r["layer2"], r["agreement"]
+    if l2["ok"]:
+        lines.append("Layer 2: " + (", ".join(f"{k} {v}" for k, v in sorted(l2["labels"].items())) or "no notes"))
+        lines += [f"  needs a person: {n['fingerprint'][:10]} {n['explanation'][:160]}" for n in l2["needs_person"]]
+    else:
+        lines.append(f"Layer 2 not run: {str(l2['error'])[:200]}")
+    if agree["reviewed"]:
+        lines.append(f"Layer 2 spot checks this week: {agree['agreed']} of {agree['reviewed']} agreed")
+    lines += [f"Never-flag entry expiring: {e}" for e in r["expected_expiring"]]
     return "\n".join(lines)
 
 
