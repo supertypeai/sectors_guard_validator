@@ -4,7 +4,7 @@ import pytest
 
 from app.guard.core import RunContext
 from app.guard.rules import completeness as comp
-from app.guard.rules import filings, market, text
+from app.guard.rules import filings, market, stock_page, text
 from app.guard.rules import financials as fin
 
 def found(check, data, ctx=None):
@@ -116,3 +116,29 @@ def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
     assert found(check, f(24e9))
     assert found(check, f(100, "2026-11-19T10:00:00+00:00"))
     assert not found(check, f(100, "2026-11-21T10:00:00+00:00"))
+
+
+REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price": 1000, "dividend_ttm": 50,
+          "yield_ttm": 0.05, "historical_valuation": [{"year": 2025, "enterprise_to_ebitda": 5, "pe_peer_avg": 10,
+                                                       "pb_peer_avg": 1}]}
+
+
+@pytest.mark.parametrize("name,data,bad", [
+    ("quarterly_behind", {"metrics": [{"symbol": "A.JK", "financials_latest_date": "2026-06-30"}],
+                          "quarters": [{"symbol": "A.JK", "date": "2026-06-30"}]},
+     {"quarters": [{"symbol": "A.JK", "date": "2026-09-30"}]}),
+    ("report_close_behind", {"report": [REPORT], "daily": [{"symbol": "A.JK", "date": "2026-11-26"}]},
+     {"daily": [{"symbol": "A.JK", "date": "2026-11-27"}]}),
+    ("ev_ebitda_zero", {"report": [REPORT]},
+     {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "enterprise_to_ebitda": 0}]}]}),
+    ("non_finite", {"report": [REPORT], "metrics": [{"symbol": "A.JK", "der_mrq": 1.0}]},
+     {"metrics": [{"symbol": "A.JK", "der_mrq": float("inf")}, {"symbol": "B.JK", "dar_mrq": "NaN"}]}),
+    ("dividend_ttm_sum", {"report": [REPORT], "dividends": [{"symbol": "A.JK", "date": "2026-05-01", "dividend": 50}]},
+     {"dividends": [{"symbol": "A.JK", "date": "2025-05-01", "dividend": 50}]}),
+    ("yield_ttm_basis", {"report": [REPORT]}, {"report": [{**REPORT, "yield_ttm": 0.5}]}),
+    ("negative_peer_median", {"report": [REPORT]},
+     {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "pe_peer_avg": -3}]}]}),
+])
+def test_stock_page_fail_rules(name, data, bad):
+    check = rule(stock_page.RULES, name)
+    assert not found(check, data) and found(check, {**data, **bad})

@@ -3,10 +3,10 @@ from __future__ import annotations
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .expected import OWNER
-from .rules import completeness, filings, financials, market, text
+from .rules import completeness, filings, financials, market, stock_page, text
 
 TARGETS = {t.name: t for t in (
-    Target("tier1_prices", 1, "data-pipeline", (21,), (
+    Target("tier1_prices", 1, OWNER, (21, 23, 4), (
         Freshness("idx_daily_data"),
         Freshness("index_daily_data"),
     ), "Today's prices are in by 21:00 WIB on trading days"),
@@ -21,13 +21,13 @@ TARGETS = {t.name: t for t in (
     Target("reporting_cadence", 3, OWNER, (6,), completeness.CADENCE_RULES, "Every company files its next quarter",
            weekdays=(0,)),
     Target("company_text", 2, OWNER, (6,), text.RULES, "Profile text uses the standard vocabulary", weekdays=(0,)),
-    Target("derived_freshness", 2, "data-pipeline", (5,), (
+    Target("derived_freshness", 2, OWNER, (5,), (
         FreshVsSource("idx_calc_metrics_daily", "latest_close_date", "idx_daily_data"),
         FreshVsSource("idx_company_report", "latest_close_date", "idx_daily_data"),
-        FreshVsSource("idx_calc_metrics_quarterly", "financials_latest_date", "idx_combine_financials_quarterly",
-                      lag_days=100, max_rows_behind=20),
-    ), "Derived tables are at least as fresh as their sources"),
-    Target("pipeline_health", 1, "data-pipeline", (8,), (CronHealth(),),
+    ), "Derived tables are at least as fresh as their sources", upstream=("tier1_prices",)),
+    Target("stock_page", 2, OWNER, (5,), stock_page.RULES, "Stock-page numbers are fresh, complete and consistent",
+           upstream=("derived_freshness",)),
+    Target("pipeline_health", 1, OWNER, (8,), (CronHealth(),),
            "Every active pg_cron job ran on schedule and did not fail"),
     Target("financials_annual", 3, OWNER, (6,), financials.ANNUAL_RULES,
            "Annual financials obey identities, signs and scale"),
