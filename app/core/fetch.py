@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from typing import Callable
 
 REQUEST = 10_000
@@ -52,12 +53,23 @@ def or_filter(q, expr: str):
     return q
 
 
+def _page(get: Callable[[], list | None], attempts: int = 3) -> list[dict]:
+    for i in range(attempts):
+        try:
+            return get() or []
+        except Exception:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.5 * (i + 1))
+    return []
+
+
 def fetch_all(build: Callable[[], object], order: tuple = ()) -> list[dict]:
     if not order:
         return build().execute().data or []
     rows: list[dict] = []
     while True:
-        part = build().order(",".join(order)).range(len(rows), len(rows) + REQUEST).execute().data or []
+        part = _page(lambda: build().order(",".join(order)).range(len(rows), len(rows) + REQUEST).execute().data)
         rows.extend(part)
         if len(part) < MIN_SERVER_CAP:
             return rows
