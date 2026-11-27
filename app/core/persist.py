@@ -3,10 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from postgrest.types import ReturnMethod
 
+from ..guard.alerts import notify
+from ..guard.core import iso_z
+from ..guard.lifecycle import ACTIVE, REGRESS_DAYS, plan
+from .fetch import fetch_all, or_filter
 from .fingerprint import to_finding
 from .severity import run_status
 
@@ -42,6 +46,33 @@ def legacy_row(result: dict) -> dict:
 
 def store_legacy_row(db, result: dict) -> None:
     db.table("validation_results").insert(legacy_row(result), returning=ReturnMethod.minimal).execute()
+
+
+def _special(db, target: str, now: datetime) -> dict:
+    cutoff = iso_z(now - timedelta(days=REGRESS_DAYS))
+    rows = fetch_all(lambda: or_filter(
+        db.table("guard_finding").select("fingerprint,state,resolved_at,clean_runs,muted_until").eq("target", target),
+        f"state.in.(acknowledged,regressed),and(state.eq.resolved,resolved_at.gt.{cutoff}),muted_until.gt.{iso_z(now)}"),
+        order=("fingerprint",))
+    return {r["fingerprint"]: r for r in rows}
+
+
+def _active(db, target: str, run_id: int) -> set | None:
+    seeded = (db.table("guard_run").select("id").eq("target", target).neq("id", run_id)
+              .not_.is_("finished_at", "null").limit(1).execute().data)
+    if not seeded:
+        return None
+    return {r["fingerprint"] for r in fetch_all(
+        lambda: db.table("guard_finding").select("fingerprint").eq("target", target).in_("state", list(ACTIVE)),
+        order=("fingerprint",))}
+
+
+def _age_unseen(db, target: str, run_id: int, now: datetime) -> None:
+    for values, op, n in (({"state": "resolved", "resolved_at": now.isoformat()}, "gte", 1),
+                          ({"clean_runs": 1}, "eq", 0)):
+        q = (db.table("guard_finding").update(values, returning=ReturnMethod.minimal)
+             .eq("target", target).in_("state", list(ACTIVE)))
+        getattr(or_filter(q, f"last_run_id.is.null,last_run_id.neq.{run_id}"), op)("clean_runs", n).execute()
 
 
 def store_all(db, row: dict) -> int | None:
@@ -80,17 +111,23 @@ def record_run(db, result: dict) -> int | None:
             db.table("guard_check_result").insert([{**c, "run_id": run_id} for c in result["checks"]],
                                                    returning=ReturnMethod.minimal).execute()
 
-        now = _now()
-        rows = list(findings.values())
-        for i in range(0, len(rows), CHUNK):
-            part = [{**r, "last_seen": now, "last_run_id": run_id} for r in rows[i:i + CHUNK]]
+        now = datetime.now(timezone.utc)
+        p = plan(findings, _special(db, target, now), _active(db, target, run_id) if result.get("alert") else None, now)
+        for i in range(0, len(p.upserts), CHUNK):
+            part = [{**r, "last_run_id": run_id} for r in p.upserts[i:i + CHUNK]]
             db.table("guard_finding").upsert(part, on_conflict="fingerprint",
                                              returning=ReturnMethod.minimal).execute()
             db.table("guard_finding_seen").insert(
                 [{"run_id": run_id, "fingerprint": r["fingerprint"]} for r in part],
                 returning=ReturnMethod.minimal).execute()
+        if result.get("full_scan") and result.get("status") != "error" and int(result.get("total_rows") or 0) > 0:
+            _age_unseen(db, target, run_id, now)
 
         db.table("guard_run").update({"finished_at": _now()}).eq("id", run_id).execute()
+        try:
+            notify(db, target, p.alertable, result.get("owner"))
+        except Exception:
+            logger.exception("alert failed for %s", target)
         return run_id
     except Exception:
         logger.exception("record_run failed for %s", target)

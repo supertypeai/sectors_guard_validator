@@ -34,6 +34,8 @@ ORDER_KEYS = {
 
 
 def or_filter(q, expr: str):
+    if hasattr(q, "or_"):
+        return q.or_(expr)
     q.params = q.params.add("or", f"({expr})")
     return q
 

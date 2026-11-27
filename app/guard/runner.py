@@ -8,6 +8,7 @@ from ..core.persist import store_all
 from ..core.severity import FAIL, WARN, legacy_status
 from .core import WIB, RunContext
 from .registry import due
+from .report import send_report
 from .settings import SettingsStore
 
 
@@ -55,6 +56,13 @@ async def run_target(db, target, now: datetime | None = None, store: bool = True
     return result
 
 
+REPORT_HOUR_WIB = 9
+
+
 async def run_due(db, now: datetime | None = None) -> list[dict]:
     now = now or datetime.now(timezone.utc)
-    return [await run_target(db, t, now) for t in due(now.astimezone(WIB).hour)]
+    hour = now.astimezone(WIB).hour
+    results = [await run_target(db, t, now) for t in due(hour)]
+    if hour == REPORT_HOUR_WIB:
+        await asyncio.to_thread(send_report, db, now)
+    return results

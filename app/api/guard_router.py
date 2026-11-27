@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel
@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from ..database.connection import get_supabase_client
 from ..guard.core import WIB
 from ..guard.registry import LEGACY_SETTINGS, TARGETS
+from ..guard.report import send_report
 from ..guard.runner import run_due, run_target
 from ..guard.settings import SettingsStore
 
@@ -40,6 +41,70 @@ async def tick(background: BackgroundTasks):
 def _settings_view(store: SettingsStore, target: str, check: str, spec: dict) -> dict:
     values = store.resolve(target, check, spec)
     return {name: {**s.spec(), "value": values[name]} for name, s in spec.items()}
+
+
+class Actor(BaseModel):
+    actor: str
+    note: str = ""
+
+
+class Snooze(Actor):
+    days: int = 7
+
+
+FINDING_COLS = ("fingerprint,target,check_name,key,period,severity,state,message,first_seen,last_seen,"
+                "muted_until,snooze_reason,ack_by,ack_at,ack_note")
+
+
+def _need(value: str, what: str) -> str:
+    if not value.strip():
+        raise HTTPException(422, f"{what} is required")
+    return value.strip()
+
+
+def _update_finding(fp: str, values: dict) -> dict:
+    rows = get_supabase_client().table("guard_finding").update(values).eq("fingerprint", fp).execute().data
+    if not rows:
+        raise HTTPException(404, "finding not found")
+    return rows[0]
+
+
+@guard_router.get("/findings")
+def findings(target: str | None = None, state: str = "open,regressed,acknowledged", limit: int = 200, offset: int = 0):
+    q = get_supabase_client().table("guard_finding").select(FINDING_COLS).in_("state", state.split(","))
+    if target:
+        q = q.eq("target", target)
+    return {"findings": q.order("last_seen", desc=True).range(offset, offset + min(limit, 1000)).execute().data}
+
+
+@guard_router.post("/findings/{fp}/ack")
+def ack(fp: str, body: Actor):
+    return _update_finding(fp, {"state": "acknowledged", "ack_by": _need(body.actor, "actor"),
+                                "ack_at": _now(), "ack_note": body.note})
+
+
+@guard_router.post("/findings/{fp}/resolve")
+def resolve(fp: str, body: Actor):
+    return _update_finding(fp, {"state": "resolved", "resolved_at": _now(), "clean_runs": 0,
+                                "ack_by": _need(body.actor, "actor"), "ack_at": _now(), "ack_note": body.note})
+
+
+@guard_router.post("/findings/{fp}/snooze")
+def snooze(fp: str, body: Snooze):
+    if not 1 <= body.days <= 30:
+        raise HTTPException(422, "days must be 1-30")
+    until = datetime.now(timezone.utc) + timedelta(days=body.days)
+    return _update_finding(fp, {"muted_until": until.isoformat(), "snooze_reason": _need(body.note, "reason"),
+                                "ack_by": _need(body.actor, "actor"), "ack_at": _now()})
+
+
+@guard_router.post("/report")
+def report():
+    return send_report(get_supabase_client())
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 @guard_router.get("/manifest")
