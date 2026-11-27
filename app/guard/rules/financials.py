@@ -83,7 +83,7 @@ def identity(label: str, lhs, rhs, skip_banks: bool = False, skip=frozenset()):
             if a is None or options is None or r["symbol"] in excluded:
                 continue
             options = options if isinstance(options, tuple) else (options,)
-            if all(abs(a - b) > tol(b, s["rel_tol"], s["abs_tol"]) for b in options):
+            if all(abs(a - b) > tol(min(abs(a), abs(b)), s["rel_tol"], s["abs_tol"]) for b in options):
                 yield hit(f"{r['symbol']} {r['period']}: {label}: {a:,.0f} vs {options[0]:,.0f}",
                           symbol=r["symbol"], period=r["period"])
     return find

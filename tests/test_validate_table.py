@@ -34,7 +34,7 @@ def run(monkeypatch):
     ({"exc": FetchError("boom")}, "validation_error"),
 ])
 async def test_no_data_and_fetch_errors_are_stored_as_errors(run, kwargs, anomaly_type):
-    result, stored = await run("idx_dividend", **kwargs)
+    result, stored = await run("idx_filings", **kwargs)
     assert result["status"] == "error"
     assert stored[-1]["status"] == "error"
     assert stored[-1]["anomalies"][0]["type"] == anomaly_type

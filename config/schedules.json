@@ -1,10 +1,7 @@
 {
   "0 0 * * *": "idx_daily_data_completeness",
-  "0 2 16 3,4,6 *": "idx_combine_financials_annual",
-  "0 3 1 * *": "idx_combine_financials_quarterly",
   "0 3 * * 1": "idx_agm",
   "0 1 * * 1": "idx_daily_data",
-  "0 4 * * 2": "idx_dividend",
   "30 4 * * 2": "idx_upcoming_dividend",
   "0 5 * * *": "idx_all_time_price",
   "15 9 * * *": "idx_filings",

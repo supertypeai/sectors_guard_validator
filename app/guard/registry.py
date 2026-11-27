@@ -41,8 +41,6 @@ TARGETS = {t.name: t for t in (
 
 LEGACY_SETTINGS = {
     ("idx_daily_data", "price_move"): {"max_abs_pct": Setting(35.0, 5, 500)},
-    ("idx_dividend", "yield"): {"max_avg_yield": Setting(0.3, 0.01, 5.0), "max_yield_change": Setting(0.1, 0.01, 5.0)},
-    ("idx_filings", "price_vs_close"): {"max_diff_pct": Setting(50.0, 1, 1000)},
     ("sgx_company_report", "staleness"): {"lag_days": Setting(2, 0, 10)},
 }
 

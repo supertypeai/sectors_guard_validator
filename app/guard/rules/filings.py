@@ -21,7 +21,7 @@ def filing_price(data, ctx, s):
     floor, cal, t = RANGES.floor(ctx), TradingCalendar.for_market("IDX"), s["tolerance_pct"] / 100
     for f in data["filings"]:
         price, when = num(f.get("price")), wib_day(f.get("timestamp"))
-        if not price or when is None or (floor and when < floor):
+        if price is None or when is None or (floor and when < floor):
             continue
         for sym in f["symbol"] if isinstance(f["symbol"], list) else [f["symbol"]]:
             row, key = px.get((sym, when.isoformat())), dict(id=f["id"], symbol=sym, date=when.isoformat())

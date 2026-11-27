@@ -4,16 +4,10 @@ on:
   schedule:
     # Daily completeness/coverage for idx_daily_data - Daily at 12 AM UTC
     - cron: '0 0 * * *'
-    # Annual financials - 3x a year (Mar, Apr, Jun) on the 16th at 2 AM UTC
-    - cron: '0 2 16 3,4,6 *'
-    # Quarterly financials - Monthly on the 1st at 3 AM UTC  
-    - cron: '0 3 1 * *'
     # AGM validation - Every Monday at 10 AM UTC+7 (3 AM UTC)
     - cron: '0 3 * * 1'
     # Daily data - Weekly every Monday at 1 AM UTC
     - cron: '0 1 * * 1'
-    # Dividend - Weekly on Tuesday at 4 AM UTC
-    - cron: '0 4 * * 2'
     # Upcoming dividend - Weekly on Tuesday at 4:30 AM UTC
     - cron: '30 4 * * 2'
     # All-time price - Daily at 5 AM UTC
@@ -62,15 +56,12 @@ on:
         type: choice
         options:
           - 'all'
-          - 'idx_combine_financials_annual'
-          - 'idx_combine_financials_quarterly'
           - 'idx_financial_sheets_annual'
           - 'idx_financial_sheets_quarterly'
           - 'idx_daily_data'
           - 'idx_daily_data_completeness'
           - 'idx_broker_summary_daily_completeness'
           - 'index_daily_data'
-          - 'idx_dividend'
           - 'idx_upcoming_dividend'
           - 'idx_all_time_price'
           - 'idx_filings'

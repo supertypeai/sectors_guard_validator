@@ -85,18 +85,6 @@ async def get_tables(_: None = Depends(verify_bearer_token)):
         # IDX financial tables for validation
         all_tables = [
             {
-                "name": "idx_combine_financials_annual", 
-                "description": "Annual financial data - Revenue, earnings, assets validation",
-                "validation_type": "Financial Performance (Annual)",
-                "rules": "Change >50% vs average change per year"
-            },
-            {
-                "name": "idx_combine_financials_quarterly", 
-                "description": "Quarterly financial data - Revenue, earnings, assets validation", 
-                "validation_type": "Financial Performance (Quarterly)",
-                "rules": "Change >50% vs average change per quarter"
-            },
-            {
                 "name": "idx_financial_sheets_annual",
                 "description": "Annual financial sheets - Accounting identity validation",
                 "validation_type": "Financial Sheets (Annual)",
@@ -125,12 +113,6 @@ async def get_tables(_: None = Depends(verify_bearer_token)):
                 "description": "Daily stock data completeness vs active symbols (yesterday, weekdays only)",
                 "validation_type": "Daily Data (Completeness)",
                 "rules": "Per-date coverage equals active symbols; close, volume, and market_cap are all non-null"
-            },
-            {
-                "name": "idx_dividend", 
-                "description": "Dividend data - Yield analysis and changes",
-                "validation_type": "Dividend Yield Analysis",
-                "rules": "Average yield ≥30% or yield change ≥10% per year; dividend_original must be ≥ 1 rupiah"
             },
             {
                 "name": "idx_upcoming_dividend",
@@ -762,8 +744,7 @@ async def get_dashboard_stats():
         
         # Get total tables count
         all_tables = [
-            "idx_combine_financials_annual", "idx_combine_financials_quarterly", 
-            "idx_daily_data", "idx_daily_data_completeness", "idx_dividend", "idx_all_time_price", 
+            "idx_daily_data", "idx_daily_data_completeness", "idx_all_time_price",
             "idx_filings", "idx_stock_split", "idx_agm", "idx_news", "sgx_company_report", "sgx_manual_input", 
             "idx_company_profile", "idx_sector_reports",
             "idx_financial_sheets_annual", "idx_financial_sheets_quarterly", "sgx_filings", "rpc_functions",
@@ -1178,8 +1159,7 @@ async def get_table_status():
         
         # Get latest validation results for each IDX table
         all_tables = [
-            "idx_combine_financials_annual", "idx_combine_financials_quarterly", 
-            "idx_daily_data", "idx_daily_data_completeness", "idx_dividend", "idx_upcoming_dividend", "idx_all_time_price", 
+            "idx_daily_data", "idx_daily_data_completeness", "idx_upcoming_dividend", "idx_all_time_price",
             "idx_filings", "idx_stock_split", "idx_agm"
         ]
         
