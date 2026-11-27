@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from ..core.fetch import fetch_table
 from ..core.severity import FAIL, WARN, legacy_status, to_legacy
 from ..database.connection import get_supabase_client
 
@@ -23,14 +24,7 @@ class GroupGuard:
         self.passes.append({"group": group, "check": check, "note": note})
 
     def _fetch_all(self, table: str, columns: str = "*") -> List[Dict[str, Any]]:
-        rows: List[Dict[str, Any]] = []
-        offset, page_size = 0, 1000
-        while True:
-            page = self.supabase.table(table).select(columns).range(offset, offset + page_size - 1).execute().data or []
-            rows.extend(page)
-            if len(page) < page_size:
-                return rows
-            offset += page_size
+        return fetch_table(lambda: self.supabase.table(table).select(columns), table)
 
     async def validate(self, only: Optional[List[str]] = None) -> Dict[str, Any]:
         selected = only or list(self.GROUPS)

@@ -12,6 +12,7 @@ import json
 from .data_validator import DataValidator
 from ..checks.financial_identities import FCF_COLS, fcf_identity_violations
 from ..core.calendar import TradingCalendar, is_stale
+from ..core.fetch import fetch_table
 from ..core.persist import record_run
 from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
@@ -274,7 +275,8 @@ class IDXFinancialValidator(DataValidator):
 
     async def _persist(self, results: Dict[str, Any], all_anomalies: Optional[list] = None) -> None:
         await self._store_validation_results(results)
-        record_run(self.supabase, {**results, "anomalies": results.get("anomalies", []) if all_anomalies is None else all_anomalies})
+        await asyncio.to_thread(record_run, self.supabase, {
+            **results, "anomalies": results.get("anomalies", []) if all_anomalies is None else all_anomalies})
 
     async def _fetch_table_data_with_filter(self, table_name: str, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Tuple[pd.DataFrame, Optional[str], Optional[str]]:
         """Fetch data from Supabase table with optional date filtering and SGX top 50 filtering"""
@@ -368,29 +370,19 @@ class IDXFinancialValidator(DataValidator):
 
                 df = pd.DataFrame(merged_rows) if merged_rows else pd.DataFrame()
             else:
-                query = self.supabase.table(query_table).select("*")
+                def build():
+                    query = self.supabase.table(query_table).select("*")
+                    if date_filter_column and start_date:
+                        query = query.gte(date_filter_column, start_date)
+                    if date_filter_column and end_date:
+                        query = query.lte(date_filter_column, end_date)
+                    return query
 
-                # If we have a target column and a start/end, apply inclusive filters
-                if date_filter_column and (start_date or end_date):
-                    try:
-                        start_val = start_date
-                        end_val = end_date
-                        if start_val:
-                            query = query.gte(date_filter_column, start_val)
-                        if end_val:
-                            query = query.lte(date_filter_column, end_val)
-                    except Exception as err:
-                        print(f"⚠️  [Validator] Failed to apply server-side date filters for {table_name}.{date_filter_column}: {err}")
-
-                # Limit to 600 rows with the newest timestamps for idx_filings
-                if query_table == 'idx_filings':
-                    query = query.order('timestamp', desc=True).limit(600)
-
-                # Execute base query
                 try:
-                    response = query.execute()
-                    raw_data = getattr(response, 'data', None)
-                    # print(f"🧪 [Validator] Raw response type={type(raw_data)} length={len(raw_data) if raw_data is not None else 'None'}")
+                    if query_table == 'idx_filings':
+                        raw_data = build().order('timestamp', desc=True).limit(600).execute().data
+                    else:
+                        raw_data = fetch_table(build, query_table)
                 except Exception as err:
                     raise FetchError(f"{query_table}: {err}") from err
                 df = pd.DataFrame(raw_data) if raw_data else pd.DataFrame()

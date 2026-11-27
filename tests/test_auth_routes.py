@@ -9,6 +9,8 @@ PROTECTED = [
     ("get", "/api/dashboard/table-data/idx_dividend"),
     ("get", "/api/sheet"),
     ("post", "/internal/fetch-sheet"),
+    ("get", "/api/guard/manifest"),
+    ("post", "/api/guard/tick"),
 ]
 
 

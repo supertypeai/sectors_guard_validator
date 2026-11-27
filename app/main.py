@@ -7,6 +7,7 @@ from app.config import settings
 from app.auth import verify_bearer_token
 
 from app.api.routes import validation_router, dashboard_router
+from app.api.guard_router import guard_router
 from app.api.sheet_router import router as sheet_router
 from app.api.sheet_router import ensure_sheet_cache_on_start
 from app.database.connection import init_database
@@ -68,6 +69,7 @@ app.include_router(validation_router, prefix="/api/validation", tags=["validatio
 app.include_router(dashboard_router, prefix="/api/dashboard", tags=["dashboard"],
                    dependencies=[Depends(verify_bearer_token)])
 app.include_router(sheet_router, dependencies=[Depends(verify_bearer_token)])
+app.include_router(guard_router, prefix="/api/guard", tags=["guard"], dependencies=[Depends(verify_bearer_token)])
 
 @app.on_event("startup")
 async def startup_event():

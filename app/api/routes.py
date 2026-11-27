@@ -11,7 +11,8 @@ import asyncio
 import httpx
 from datetime import datetime, timedelta, timezone
 
-from ..core.persist import record_run, store_legacy_row
+from ..core.persist import store_all
+from ..guard.core import parse_ts
 from ..database.connection import get_supabase_client
 from ..validators.idx_financial_validator import IDXFinancialValidator
 from ..validators.sgx_reit_guard_validator import SgxReitGuardValidator
@@ -49,8 +50,7 @@ def _heartbeat_payload() -> Tuple[Dict[str, Any], int]:
         return {"ok": False, "reason": "db_unreachable"}, 503
     if not rows:
         return {"ok": False, "reason": "no_runs"}, 503
-    last = datetime.fromisoformat(rows[0]["finished_at"].replace("Z", "+00:00"))
-    age_h = (datetime.now(timezone.utc) - last).total_seconds() / 3600
+    age_h = (datetime.now(timezone.utc) - parse_ts(rows[0]["finished_at"])).total_seconds() / 3600
     ok = age_h <= HEARTBEAT_HOURS
     return {"ok": ok, "age_hours": round(age_h, 1)}, 200 if ok else 503
 
@@ -67,11 +67,7 @@ def heartbeat():
 async def _store_and_alert(name: str, result: Dict[str, Any], email_as: Optional[str] = None, **overrides) -> None:
     row = {**result, **overrides, "table_name": name}
     try:
-        db = get_supabase_client()
-        try:
-            store_legacy_row(db, row)
-        finally:
-            record_run(db, row)
+        await asyncio.to_thread(store_all, get_supabase_client(), row)
     except Exception as db_error:
         print(f"⚠️  [API] Failed to store {name} results: {db_error}")
     if result.get("anomalies_count", 0) > 0:
@@ -311,7 +307,8 @@ async def run_guard(guard_name: str, group: Optional[str] = None) -> Dict[str, A
     validator = GUARD_VALIDATORS[guard_name]()
     result = await (validator.validate(only=[group]) if group else validator.validate())
     print(f"✅ [API] {guard_name} {group or ''} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-    await _store_and_alert(f"{guard_name}_{group}" if group else guard_name, result, email_as=guard_name)
+    await _store_and_alert(f"{guard_name}_{group}" if group else guard_name, result, email_as=guard_name,
+                           full_scan=group is None)
     return result
 
 

@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+from .checks import CronHealth, Freshness, FreshVsSource
+from .core import Setting, Target
+
+TARGETS = {t.name: t for t in (
+    Target("tier1_prices", 1, "data-pipeline", (21,), (
+        Freshness("idx_daily_data"),
+        Freshness("index_daily_data"),
+        Freshness("sgx_daily_data", market="SGX", lag_days=2),
+    ), "Today's prices are in by 21:00 WIB on trading days"),
+    Target("derived_freshness", 2, "data-pipeline", (22,), (
+        FreshVsSource("idx_calc_metrics_daily", "latest_close_date", "idx_daily_data"),
+        FreshVsSource("idx_company_report", "latest_close_date", "idx_daily_data"),
+        FreshVsSource("idx_calc_metrics_quarterly", "financials_latest_date", "idx_combine_financials_quarterly",
+                      lag_days=100, max_rows_behind=20),
+    ), "Derived tables are at least as fresh as their sources"),
+    Target("pipeline_health", 1, "data-pipeline", (8,), (CronHealth(),),
+           "Every active pg_cron job ran on schedule and did not fail"),
+)}
+
+LEGACY_SETTINGS = {
+    ("idx_daily_data", "price_move"): {"max_abs_pct": Setting(35.0, 5, 500)},
+    ("idx_dividend", "yield"): {"max_avg_yield": Setting(0.3, 0.01, 5.0), "max_yield_change": Setting(0.1, 0.01, 5.0)},
+    ("idx_filings", "price_vs_close"): {"max_diff_pct": Setting(50.0, 1, 1000)},
+    ("sgx_company_report", "staleness"): {"lag_days": Setting(2, 0, 10)},
+}
+
+
+def specs() -> dict:
+    out = {(t.name, c.name): c.settings for t in TARGETS.values() for c in t.checks}
+    out.update(LEGACY_SETTINGS)
+    return out
+
+
+def due(hour_wib: int) -> list:
+    return [t for t in TARGETS.values() if hour_wib in t.hours_wib]

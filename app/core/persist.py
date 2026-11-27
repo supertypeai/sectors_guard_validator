@@ -44,6 +44,14 @@ def store_legacy_row(db, result: dict) -> None:
     db.table("validation_results").insert(legacy_row(result), returning=ReturnMethod.minimal).execute()
 
 
+def store_all(db, row: dict) -> int | None:
+    try:
+        store_legacy_row(db, row)
+    except Exception:
+        logger.exception("legacy store failed for %s", row.get("table_name"))
+    return record_run(db, row)
+
+
 def record_run(db, result: dict) -> int | None:
     if os.getenv("GUARD_STORE_ENABLED") != "1":
         return None
@@ -66,7 +74,11 @@ def record_run(db, result: dict) -> int | None:
             "findings": len(findings),
             "error": result.get("error"),
             "git_sha": os.getenv("GIT_SHA"),
+            "settings": result.get("settings") or {},
         }).execute().data[0]["id"]
+        if result.get("checks"):
+            db.table("guard_check_result").insert([{**c, "run_id": run_id} for c in result["checks"]],
+                                                   returning=ReturnMethod.minimal).execute()
 
         now = _now()
         rows = list(findings.values())

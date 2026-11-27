@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+from typing import Callable
+
+REQUEST = 10_000
+
+ORDER_KEYS = {
+    "idx_combine_financials_annual": ("symbol", "date"),
+    "idx_combine_financials_quarterly": ("symbol", "date"),
+    "idx_financial_sheets_annual": ("symbol", "date"),
+    "idx_financial_sheets_quarterly": ("symbol", "date"),
+    "idx_daily_data": ("symbol", "date"),
+    "index_daily_data": ("date", "index_code"),
+    "idx_dividend": ("symbol", "date"),
+    "idx_upcoming_dividend": ("symbol", "payment_date"),
+    "idx_all_time_price": ("symbol", "type"),
+    "idx_filings": ("id",),
+    "idx_stock_split": ("symbol", "date"),
+    "idx_agm": ("symbol", "recording_date"),
+    "idx_news": ("id",),
+    "sgx_company_report": ("symbol",),
+    "sgx_manual_input": ("symbol", "financial_year"),
+    "idx_company_profile": ("symbol",),
+    "sgx_filings": ("id",),
+    "sgx_companies": ("symbol",),
+    "idx_broker_summary_daily": ("symbol", "date", "broker_code"),
+    "sgx_agm": ("symbol", "agm_date", "meeting_type"),
+    "sgx_reit_property": ("symbol", "financial_year", "property_name"),
+    "sgx_reit_top_tenant": ("symbol", "financial_year", "rank"),
+    "sgx_reit_performance": ("symbol", "financial_year"),
+    "sgx_reit_property_transaction": ("symbol", "financial_year", "transaction_type", "property_name"),
+    "sgx_periodic_financial": ("symbol", "date"),
+}
+
+
+def or_filter(q, expr: str):
+    q.params = q.params.add("or", f"({expr})")
+    return q
+
+
+def fetch_all(build: Callable[[], object], order: tuple = ()) -> list[dict]:
+    if not order:
+        return build().execute().data or []
+    rows: list[dict] = []
+    while True:
+        q = build()
+        for col in order:
+            q = q.order(col)
+        part = q.range(len(rows), len(rows) + REQUEST).execute().data or []
+        if not part:
+            return rows
+        rows.extend(part)
+
+
+def fetch_table(build: Callable[[], object], table: str) -> list[dict]:
+    return fetch_all(build, ORDER_KEYS.get(table, ()))
