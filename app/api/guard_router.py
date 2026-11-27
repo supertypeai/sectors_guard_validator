@@ -110,7 +110,7 @@ def findings(view: str = "attention", severity: str | None = None, target: str |
     offset, limit = _page(limit, offset)
     db = get_supabase_client()
     res = (f.apply(db.table("guard_finding").select(FINDING_COLS, count="exact"), _now())
-           .order(col, desc=desc).order("fingerprint").range(offset, offset + limit - 1).execute())
+           .order(f"{col}{'.desc' if desc else ''},fingerprint").range(offset, offset + limit).execute())
     rows = res.data or []
     try:
         notes = layer2.latest_notes(db, [r["fingerprint"] for r in rows])
@@ -288,7 +288,7 @@ def runs(target: str | None = None, status: str | None = None, limit: int = 50, 
         q = q.in_("target", list(_csv(target)))
     if status:
         q = q.in_("status", list(_csv(status)))
-    res = q.order("id", desc=True).range(offset, offset + limit - 1).execute()
+    res = q.order("id", desc=True).range(offset, offset + limit).execute()
     return {"runs": res.data or [], "total": res.count or 0}
 
 
@@ -389,6 +389,6 @@ def activity(actor: str | None = None, action: str | None = None, target: str | 
         query = query.gte("at", since)
     if text := views.clean(q):
         query = or_filter(query, f"summary.ilike.*{text}*,target.ilike.*{text}*,check_name.ilike.*{text}*")
-    res = query.order("at", desc=True).range(offset, offset + limit - 1).execute()
+    res = query.order("at.desc,id.desc").range(offset, offset + limit).execute()
     actors = db.table("guard_event").select("actor").order("at", desc=True).limit(1000).execute().data or []
     return {"events": res.data or [], "total": res.count or 0, "actors": sorted({a["actor"] for a in actors})}
