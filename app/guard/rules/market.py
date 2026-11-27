@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from datetime import timedelta
+
+from ...core.calendar import TradingCalendar
+from ...core.severity import FAIL, WARN
+from ..core import Load, Rule, Setting
+from .common import day, group, hit, num
+
+IDX_DAILY = Load("idx_daily_data", "symbol,date,volume", "date", days=45, sweep_days=400)
+SGX_DAILY = Load("sgx_daily_data", "symbol,date,close", "date", days=45, sweep_days=400)
+SGX_NONPOSITIVE = Load("sgx_daily_data", "symbol,date,close", filters=(("lte", "close", 0),), empty_ok=True)
+SUSPENSIONS = Load("idx_suspension", "symbol,suspension_date")
+SPLITS = Load("sgx_stock_split", "symbol,date")
+UNIVERSE = Load("idx_company_report", "symbol")
+
+
+def close_positive(data, ctx, s):
+    for sym, rs in group(data["prices"]).items():
+        dates = sorted(str(r["date"]) for r in rs)
+        yield hit(f"{sym}: {len(dates)} closes <= 0 between {dates[0]} and {dates[-1]}", symbol=sym)
+
+
+def extreme_move(data, ctx, s):
+    n, splits = s["lookback_rows"], group(data["splits"])
+    for sym, rs in group(data["prices"]).items():
+        rs = sorted((r for r in rs if (num(r["close"]) or 0) > 0), key=lambda r: str(r["date"]))
+        i = 0
+        while i + n < len(rs):
+            prev, cur = rs[i], rs[i + n]
+            a, b = num(prev["close"]), num(cur["close"])
+            ratio = b / a
+            if min(a, b) > s["tick_max"] and not s["down_ratio"] < ratio < s["up_ratio"]:
+                near = [x["date"] for x in splits.get(sym, ())
+                        if x["date"] and abs((day(x["date"]) - day(cur["date"])).days) <= 10]
+                note = f"; corporate action on {near[0]} may be unadjusted" if near else ""
+                yield hit(f"{sym}: close {a:g} on {prev['date']} -> {b:g} on {cur['date']} ({ratio - 1:+.0%}){note}",
+                          symbol=sym, date=cur["date"])
+                i += n
+                continue
+            i += 1
+
+
+def suspended(rows, start, end) -> bool:
+    starts = [d for x in rows if (d := day(x["suspension_date"])) and d <= end]
+    return bool(starts) and (start is None or max(starts) >= start - timedelta(days=400))
+
+
+def _days(rows) -> list:
+    return sorted({d for r in rows if (d := day(r["date"]))})
+
+
+def gaps(market: str):
+    def find(data, ctx, s):
+        all_days = _days(data["prices"])
+        if not all_days:
+            return
+        cal, first, latest = TradingCalendar.for_market(market), all_days[0], all_days[-1]
+        susp, by = group(data.get("suspensions", ())), group(data["prices"])
+        for sym in sorted(set(by) | {u["symbol"] for u in data.get("universe", ())}):
+            dates = _days(by.get(sym, ()))
+            if not dates:
+                if not suspended(susp.get(sym, ()), None, latest):
+                    yield hit(f"{sym}: listed but no {market} prices since {first}", symbol=sym)
+                continue
+            spans = list(zip(dates, dates[1:]))
+            if dates[-1] < latest:
+                spans.append((dates[-1], latest + timedelta(days=1)))
+            for a, b in spans:
+                missing = cal.trading_days_between(a, b)
+                if missing > s["max_gap_days"] and not suspended(susp.get(sym, ()), a, b):
+                    yield hit(f"{sym}: no {market} prices for {missing} trading days after {a}",
+                              symbol=sym, date=a.isoformat())
+    return find
+
+
+def untraded(data, ctx, s):
+    all_days = _days(data["prices"])
+    if not all_days:
+        return
+    latest, susp = all_days[-1], group(data["suspensions"])
+    for sym, rs in group(data["prices"]).items():
+        traded = [d for r in rs if (num(r["volume"]) or 0) > 0 and (d := day(r["date"]))]
+        last = max(traded) if traded else None
+        if last and (latest - last).days <= s["max_days"]:
+            continue
+        if suspended(susp.get(sym, ()), last, latest):
+            continue
+        yield hit(f"{sym}: no trade since {last or 'the start of the window'} (market at {latest}), "
+                  f"not in idx_suspension", symbol=sym, date=last.isoformat() if last else None)
+
+
+GAP = {"max_gap_days": Setting(5, 1, 60)}
+SGX_RULES = (
+    Rule("close_positive", {"prices": SGX_NONPOSITIVE}, close_positive, FAIL),
+    Rule("extreme_move", {"prices": SGX_DAILY, "splits": SPLITS}, extreme_move, WARN,
+         {"lookback_rows": Setting(5, 1, 20), "up_ratio": Setting(6.0, 1.5, 100.0),
+          "down_ratio": Setting(0.17, 0.001, 0.9), "tick_max": Setting(0.005, 0.0, 1.0)}),
+    Rule("price_gap", {"prices": SGX_DAILY}, gaps("SGX"), FAIL, GAP),
+)
+IDX_RULES = (
+    Rule("price_gap", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "universe": UNIVERSE}, gaps("IDX"), FAIL, GAP),
+    Rule("untraded_not_suspended", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS}, untraded, WARN,
+         {"max_days": Setting(7, 1, 60)}),
+)

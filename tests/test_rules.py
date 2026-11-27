@@ -1,9 +1,19 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from app.guard.core import RunContext
+from app.guard.rules import completeness as comp
+from app.guard.rules import filings, market, text
 from app.guard.rules import financials as fin
+
+def found(check, data, ctx=None):
+    ctx = ctx or RunContext(datetime(2026, 11, 27, 5, tzinfo=timezone.utc))
+    return list(check.find(data, ctx, {n: st.default for n, st in check.settings.items()}))
+
+
+def rule(rules, name):
+    return next(r for r in rules if r.name == name)
 
 
 def row(period="2024", **kw):
@@ -37,15 +47,72 @@ def test_fail_rules_fire_on_bad_rows_and_pass_on_good_rows(name, bad, good):
 
 
 def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
-    rule = next(r for r in fin.SOURCE_RULES if r.name == "cross_source_scale")
-    s = {n: st.default for n, st in rule.settings.items()}
+    check = rule(fin.SOURCE_RULES, "cross_source_scale")
 
-    def found(yahoo_ocf, sheets_ocf, currency="IDR"):
-        data = {"yahoo": [{"symbol": "AAAA.JK", "date": "2024-12-31", "net_operating_cash_flow": yahoo_ocf}],
-                "sheets": [{"symbol": "AAAA.JK", "date": "2024-12-31", "currency": currency,
-                            "cash_flow_metrics": {"operating_cash_flow": sheets_ocf}}],
-                "manual": []}
-        return list(rule.find(data, RunContext(datetime(2026, 11, 28, tzinfo=timezone.utc)), s))
+    def hits(yahoo_ocf, sheets_ocf, currency="IDR"):
+        return found(check, {
+            "yahoo": [{"symbol": "AAAA.JK", "date": "2024-12-31", "net_operating_cash_flow": yahoo_ocf}],
+            "sheets": [{"symbol": "AAAA.JK", "date": "2024-12-31", "currency": currency,
+                        "cash_flow_metrics": {"operating_cash_flow": sheets_ocf}}],
+            "manual": []})
 
-    assert found(1e12, 1e9) and not found(1e12, 1.05e12)
-    assert not found(1e12, 1e9, "USD") and not found(1.6e13, 1e9)
+    assert hits(1e12, 1e9) and not hits(1e12, 1.05e12)
+    assert not hits(1e12, 1e9, "USD") and not hits(1.6e13, 1e9)
+
+
+def prices(sym, start, end, skip=()):
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    return [{"symbol": sym, "date": d.isoformat(), "close": 1.0, "volume": 1} for d in days
+            if d.weekday() < 5 and d not in skip]
+
+
+def test_price_gap_fires_on_a_hole_unless_a_recent_suspension_covers_it():
+    hole = {date(2026, 10, 1) + timedelta(days=i) for i in range(11)}
+    data = {"prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30), hole), "universe": [],
+            "suspensions": []}
+    check = rule(market.IDX_RULES, "price_gap")
+    assert found(check, data)
+    assert not found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2026-09-30"}]})
+    assert found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2024-01-02"}]})
+    assert not found(check, {**data, "prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30))})
+
+
+def test_close_positive_groups_by_symbol():
+    rows = [{"symbol": "X.SI", "date": d, "close": 0} for d in ("2026-01-02", "2026-01-05")]
+    assert [h["symbol"] for h in found(market.SGX_RULES[0], {"prices": rows})] == ["X.SI"]
+
+
+def test_prior_year_yield_null_waits_for_grace_and_ignores_current_year():
+    check = rule(comp.DIVIDEND_RULES, "prior_year_yield_null")
+    rows = [{"symbol": "A.JK", "date": "2025-06-01", "yield": None}, {"symbol": "B.JK", "date": "2026-02-01",
+                                                                       "yield": None}]
+    at = lambda d: RunContext(datetime(d.year, d.month, d.day, 5, tzinfo=timezone.utc))
+    assert [h["symbol"] for h in found(check, {"dividends": rows}, at(date(2027, 1, 15)))] == ["B.JK"]
+    assert [h["symbol"] for h in found(check, {"dividends": rows}, at(date(2026, 1, 15)))] == ["A.JK"]
+    assert not found(check, {"dividends": rows}, at(date(2026, 1, 5)))
+
+
+def test_monthly_load_due_and_shrink_ignore_periods_after_the_expected_one():
+    due, shrink = comp.LOAD_RULES[:2]
+    rows = lambda month, n: [{"symbol": f"S{i}", "date": f"2026-{month:02d}-28"} for i in range(n)]
+    assert found(due, {"rows": rows(9, 10)}) and not found(due, {"rows": rows(9, 10) + rows(10, 10)})
+    assert found(shrink, {"rows": rows(9, 10) + rows(10, 5)})
+    assert not found(shrink, {"rows": rows(9, 10) + rows(10, 10) + rows(11, 1)})
+
+
+def test_position_vocab_flags_non_standard_titles():
+    check = rule(text.RULES, "position_vocab")
+    ok = {"symbol": "A.JK", "directors": [{"position": "Director"}], "commissioners": []}
+    assert not found(check, {"profiles": [ok]})
+    assert found(check, {"profiles": [{**ok, "directors": [{"position": "Direktur"}]}]})
+
+
+def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
+    check = filings.RULES[0]
+    px = [{"symbol": "A.JK", "date": "2026-11-20", "low": 95, "high": 105, "close": 100}]
+    f = lambda price, ts="2026-11-19T20:00:00+00:00": {"filings": [{"id": 1, "symbol": ["A.JK"], "timestamp": ts,
+                                                                     "price": price}], "prices": px}
+    assert not found(check, f(100))
+    assert found(check, f(24e9))
+    assert found(check, f(100, "2026-11-19T10:00:00+00:00"))
+    assert not found(check, f(100, "2026-11-21T10:00:00+00:00"))

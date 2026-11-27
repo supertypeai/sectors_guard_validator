@@ -59,6 +59,10 @@ class Check:
     def windowed(self) -> bool:
         return any(spec.days and spec.scoped for spec in self.loads.values())
 
+    @property
+    def empty_ok(self) -> bool:
+        return bool(self.loads) and all(spec.empty_ok for spec in self.loads.values())
+
     def run(self, ctx: "RunContext", db, s: dict) -> tuple[int, list[dict]]:
         raise NotImplementedError
 
@@ -73,6 +77,7 @@ class Load:
     since_year_start: bool = False
     scoped: bool = True
     filters: tuple = ()
+    empty_ok: bool = False
 
     def floor(self, ctx: "RunContext") -> date | None:
         if self.since_year_start:

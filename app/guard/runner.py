@@ -38,8 +38,9 @@ def _run_check(target: str, check, ctx, db, s) -> tuple[dict, list[dict]]:
         return _result(check.name, ERROR, ms=_ms(t0), error=f"{type(e).__name__}: {e}"[:1000]), []
     kept = [{"type": check.name, **f, "severity": s["severity"]} for f in found
             if not is_expected(target, check.name, f, ctx.today)]
-    status = NO_DATA if not rows else (s["severity"] if kept else PASS)
-    return _result(check.name, status, rows, _ms(t0), None if rows else "no rows scanned",
+    no_data = not rows and not check.empty_ok
+    status = NO_DATA if no_data else (s["severity"] if kept else PASS)
+    return _result(check.name, status, rows, _ms(t0), "no rows scanned" if no_data else None,
                    len(found) - len(kept)), kept
 
 

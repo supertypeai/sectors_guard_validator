@@ -3,14 +3,24 @@ from __future__ import annotations
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .expected import OWNER
-from .rules import financials
+from .rules import completeness, filings, financials, market, text
 
 TARGETS = {t.name: t for t in (
     Target("tier1_prices", 1, "data-pipeline", (21,), (
         Freshness("idx_daily_data"),
         Freshness("index_daily_data"),
-        Freshness("sgx_daily_data", market="SGX", lag_days=2),
     ), "Today's prices are in by 21:00 WIB on trading days"),
+    Target("sgx_prices", 1, OWNER, (22,), (Freshness("sgx_daily_data", market="SGX", lag_days=2), *market.SGX_RULES),
+           "SGX prices are fresh, positive, plausible and without gaps"),
+    Target("idx_trading", 1, OWNER, (22,), market.IDX_RULES, "No IDX price gaps; untraded stocks are suspended"),
+    Target("filings", 2, OWNER, (7,), filings.RULES, "Filing prices sit within the day's trading range"),
+    Target("dividends", 2, OWNER, (6,), completeness.DIVIDEND_RULES, "Dividends land and yields are sane",
+           weekdays=(1,)),
+    Target("monthly_loads", 3, OWNER, (10,), completeness.LOAD_RULES,
+           "Monthly loads arrive by the 10th and don't shrink"),
+    Target("reporting_cadence", 3, OWNER, (6,), completeness.CADENCE_RULES, "Every company files its next quarter",
+           weekdays=(0,)),
+    Target("company_text", 2, OWNER, (6,), text.RULES, "Profile text uses the standard vocabulary", weekdays=(0,)),
     Target("derived_freshness", 2, "data-pipeline", (5,), (
         FreshVsSource("idx_calc_metrics_daily", "latest_close_date", "idx_daily_data"),
         FreshVsSource("idx_company_report", "latest_close_date", "idx_daily_data"),
