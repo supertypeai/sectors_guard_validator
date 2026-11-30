@@ -87,7 +87,7 @@ def deliveries(destination: str | None = None, status: str | None = None, limit:
 
 @integrations_router.post("/integrations/deliveries/{delivery_id}/retry")
 def retry_delivery(delivery_id: int, body: Actor):
-    return _guarded(delivery.retry, get_supabase_client(), _need(body.actor, "actor"), delivery_id)
+    return _guarded(delivery.retry, get_supabase_client(), delivery_id, _need(body.actor, "actor"))
 
 
 class TableRecipients(BaseModel):

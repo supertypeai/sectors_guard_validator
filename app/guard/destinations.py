@@ -69,7 +69,7 @@ class Destination:
         return {"connected": self.missing(TEST, cfg) is None, "detail": self.missing(TEST, cfg)}
 
     def describe(self, cfg: dict) -> dict:
-        return {"label": self.label, "events": list(self.events), "secrets": [_secret(*s) for s in self.secrets],
+        return {"label": self.label, "offered": list(self.events), "secrets": [_secret(*s) for s in self.secrets],
                 "connection": self.connection(cfg),
                 "blocked": {e: why for e in self.events if (why := self.missing(e, cfg))}}
 
