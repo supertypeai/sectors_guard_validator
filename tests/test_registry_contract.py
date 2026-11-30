@@ -1,7 +1,8 @@
-from datetime import date
+import re
+from pathlib import Path
 
 from app.core.fetch import ORDER_KEYS
-from app.guard.expected import FALLBACK
+from app.guard.expected import exception_id
 from app.guard.registry import TARGETS
 
 
@@ -17,7 +18,8 @@ def test_targets_are_complete_and_loads_are_pageable():
                 assert spec.table in ORDER_KEYS, (t.name, c.name, spec.table)
 
 
-def test_expected_entries_point_at_real_checks():
-    checks = {(t.name, c.name) for t in TARGETS.values() for c in t.checks}
-    for e in FALLBACK:
-        assert (e.target, e.check) in checks and e.reason and e.owner and isinstance(e.expires, date), e
+def test_seeded_exception_points_at_a_real_check_with_a_matching_id():
+    sql = Path("migrations/2026-11-30_guard.sql").read_text(encoding="utf-8")
+    target, check, exc_id = re.search(r"values \('exception', '(\w+)', '(\w+)', '(\w+)'", sql).groups()
+    assert (target, check) in {(t.name, c.name) for t in TARGETS.values() for c in t.checks}
+    assert exc_id == exception_id(target, check, {"symbol": "CRAB.JK"})

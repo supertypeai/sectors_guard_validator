@@ -187,7 +187,7 @@ class AddException(Write):
 
 
 class ExceptionId(Write):
-    exception_id: int
+    exception_id: str
 
 
 class ChangeSetting(Write):
@@ -198,7 +198,7 @@ class ChangeSetting(Write):
 
 
 class LabelNote(Write):
-    note_id: int
+    fingerprint: str
     label: Literal[LABELS]
 
 
@@ -222,7 +222,7 @@ def _triage(a: Triage) -> dict:
         rows = gr.findings("attention", _csv(a.severity), group["target"], group["check_name"], "", "newest",
                            a.samples, 0)["findings"]
         group["samples"] = [{k: f.get(k) for k in ("fingerprint", "severity", "state", "message", "key", "period",
-                                                   "first_seen", "note")} for f in rows]
+                                                   "first_seen", "review")} for f in rows]
     return {"total": g["total"], "views": g["views"], "groups": g["groups"][:a.groups],
             "more_groups": max(0, len(g["groups"]) - a.groups)}
 
@@ -290,8 +290,9 @@ TOOLS = {t.name: t for t in (
          "ticker across every check with q='BBCA'. Paginate with limit/offset.", Findings,
          lambda a: gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, a.sort, a.limit, a.offset,
                                a.source)),
-    Tool("get_finding", "One finding with Claude's notes, the runs it was seen in, its full event history "
-         "(actions, comments, reports) and other active findings for the same symbol.", Fingerprint,
+    Tool("get_finding", "One finding with Claude's latest note, how many runs saw it, its full event history "
+         "(actions, comments, reports, earlier Claude notes) and other active findings for the same symbol.",
+         Fingerprint,
          lambda a: gr.finding(a.fingerprint)),
     Tool("target_health", "One target end to end: schedule and next run, last 10 runs, open findings per check, "
          "exceptions, recent activity, and every check's settings and source tables.", TargetName, _health),
@@ -346,7 +347,7 @@ TOOLS = {t.name: t for t in (
                                                    value=a.value)), read_only=False, destructive=True),
     Tool("label_note", "Record a person's verdict on Claude's note for a finding (real_error, expected, "
          "needs_person).", LabelNote,
-         lambda a: gr.review_note(a.note_id, gr.Review(actor=a.actor, label=a.label)), read_only=False),
+         lambda a: gr.review_note(a.fingerprint, gr.Review(actor=a.actor, label=a.label)), read_only=False),
 )}
 
 
@@ -442,7 +443,7 @@ def _initialize(params: dict) -> dict:
     asked = params.get("protocolVersion")
     return {"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
             "capabilities": {"tools": {"listChanged": False}, "prompts": {"listChanged": False}},
-            "serverInfo": {"name": "sectors-guard", "title": "Sectors Guard", "version": "1.1.0"},
+            "serverInfo": {"name": "sectors-guard", "title": "Sectors Guard", "version": "1.2.0"},
             "instructions": INSTRUCTIONS}
 
 

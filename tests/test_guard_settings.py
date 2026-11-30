@@ -9,5 +9,7 @@ def test_setting_range_enforced_and_audited(client, auth_header, monkeypatch):
     assert client.put("/api/guard/settings", json={**body, "value": 9000}, headers=auth_header).status_code == 422
     assert client.put("/api/guard/settings", json={**body, "actor": " ", "value": 40}, headers=auth_header).status_code == 422
     assert client.put("/api/guard/settings", json={**body, "value": 40}, headers=auth_header).status_code == 200
-    audit = db.ops_for("guard_setting_audit", "insert")
-    assert len(audit) == 1 and audit[0]["old_value"] == 35.0 and audit[0]["new_value"] == 40.0
+    saved = db.ops_for("guard_setting", "upsert")
+    assert len(saved) == 1 and saved[0]["kind"] == "check" and saved[0]["value"] == 40.0
+    event = db.ops_for("guard_event", "insert")
+    assert len(event) == 1 and event[0]["detail"]["old"] == 35.0 and event[0]["detail"]["new"] == 40.0

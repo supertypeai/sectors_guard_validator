@@ -18,7 +18,7 @@ from .destinations import DESTINATIONS, LEGACY, SendError
 from .messages import ALERT, DIGEST, REPORTED, REVIEW, SYSTEM, Message, at_least
 
 logger = logging.getLogger(__name__)
-TABLE, CONFIG = "guard_delivery", "guard_destination"
+TABLE, CONFIG, KIND = "guard_delivery", "guard_setting", "destination"
 DAILY_CAP, MAX_ATTEMPTS, BATCH, CACHE_SECONDS = 3, 3, 50, 60
 QUIET_DAYS, REGRESSED_QUIET_HOURS, CLAIM_MINUTES, FP_CHUNK = 7, 24, 15, 200
 SENT = ("pending", "sending", "sent")
@@ -53,12 +53,13 @@ def load(db, fresh: bool = False) -> dict:
         return hit[1]
     out = {name: default(name) for name in DESTINATIONS}
     try:
-        for r in db.table(CONFIG).select("*").execute().data or []:
+        for r in db.table(CONFIG).select("name,value,updated_by,updated_at").eq("kind", KIND).execute().data or []:
             if r["name"] in out:
-                out[r["name"]] = {**out[r["name"]], **{k: r[k] for k in FIELDS if r.get(k) is not None},
+                v = r["value"] or {}
+                out[r["name"]] = {**out[r["name"]], **{k: v[k] for k in FIELDS if v.get(k) is not None},
                                   "stored": True, "updated_by": r.get("updated_by"), "updated_at": r.get("updated_at")}
     except Exception:
-        logger.warning("guard_destination unavailable; using defaults", exc_info=True)
+        logger.warning("destination settings unavailable; using defaults", exc_info=True)
     _cache["cfg"] = (time.monotonic(), out)
     return out
 
@@ -92,41 +93,16 @@ def _row(name: str, msg: Message, key: str, now: datetime, status: str = "pendin
             "status": status, "next_attempt_at": now.isoformat(), **extra}
 
 
-def _insert(db, rows: list[dict]) -> None:
+def _enqueue(db, rows: list[dict]) -> None:
     if rows:
         db.table(TABLE).upsert(rows, on_conflict="destination,event,dedupe_key", ignore_duplicates=True,
                                returning=ReturnMethod.minimal).execute()
 
 
-def _send_direct(cfgs: dict, name: str, raw: dict, key: str) -> bool:
-    try:
-        DESTINATIONS[name].send(Message.from_json(raw), cfgs[name], key)
-        return True
-    except Exception:
-        logger.warning("direct %s delivery failed", name, exc_info=True)
-        return False
-
-
-def _fallback(cfgs: dict, rows: list[dict]) -> None:
-    for r in rows:
-        if r["status"] == "pending" and not _send_direct(cfgs, r["destination"], r["message"], r["dedupe_key"]):
-            for name in backups(cfgs, r["event"], r["destination"]):
-                _send_direct(cfgs, name, r["message"], r["dedupe_key"])
-
-
-def _enqueue(db, cfgs: dict, rows: list[dict]) -> None:
-    try:
-        _insert(db, rows)
-    except Exception:
-        logger.warning("guard_delivery unavailable; sending directly", exc_info=True)
-        _fallback(cfgs, rows)
-
-
 def publish(db, msg: Message, key: str, now: datetime | None = None) -> list[str]:
     now = now or datetime.now(timezone.utc)
-    cfgs = load(db)
-    names = route(cfgs, msg.event)
-    _enqueue(db, cfgs, [_row(n, msg, key, now) for n in names])
+    names = route(load(db), msg.event)
+    _enqueue(db, [_row(n, msg, key, now) for n in names])
     return names
 
 
@@ -177,7 +153,7 @@ def enqueue_alert(db, target: str, findings: list[dict], owner: str | None = Non
     plans = plan_alerts(cfgs, findings, *alert_history(db, [f["fingerprint"] for f in findings], now), now)
     rows = [_row(name, messages.alert(target, picked, owner), _key(target, *sorted(f["fingerprint"] for f in picked)),
                  now, status) for name, (picked, status) in plans.items()]
-    _enqueue(db, cfgs, rows)
+    _enqueue(db, rows)
 
 
 def held_today(db, now: datetime) -> int:
@@ -196,8 +172,7 @@ def enqueue_digests(db, now: datetime, build, force: bool = False) -> list[str]:
         return []
     report = build(db, now)
     key = f"digest:{local:%Y-%m-%dT%H:%M}" if force else f"digest:{local.date()}"
-    rows = [_row(n, messages.digest(report, cfgs[n]["min_severity"]), key, now) for n in due]
-    _enqueue(db, cfgs, rows)
+    _enqueue(db, [_row(n, messages.digest(report, cfgs[n]["min_severity"]), key, now) for n in due])
     return due
 
 
@@ -209,7 +184,7 @@ def _update(db, row_id: int, values: dict) -> dict:
 def _failover(db, row: dict, cfgs: dict, now: datetime) -> None:
     names = backups(cfgs, row["event"], row["destination"])
     msg = Message.from_json(row["message"])
-    _enqueue(db, cfgs, [_row(n, msg, f"{row['dedupe_key']}:backup", now) for n in names])
+    _enqueue(db, [_row(n, msg, f"{row['dedupe_key']}:backup", now) for n in names])
 
 
 def deliver(db, row: dict, cfgs: dict, now: datetime | None = None, manual: bool = False) -> dict:
@@ -266,17 +241,7 @@ def send_test(db, name: str, actor: str, now: datetime | None = None) -> dict:
     msg = messages.test(DESTINATIONS[name].label, actor, now)
     row = {**_row(name, msg, f"test:{uuid.uuid4().hex}", now, "sending", test=True, actor=actor),
            "next_attempt_at": (now + timedelta(minutes=CLAIM_MINUTES)).isoformat()}
-    try:
-        stored = db.table(TABLE).insert(row).execute().data[0]
-    except Exception:
-        logger.warning("guard_delivery unavailable; test not logged", exc_info=True)
-        try:
-            DESTINATIONS[name].send(msg, cfgs[name], row["dedupe_key"])
-            out = {**row, "status": "sent", "attempts": 1}
-        except SendError as e:
-            out = {**row, "status": "failed", "attempts": 1, "error": str(e)}
-    else:
-        out = deliver(db, stored, cfgs, now)
+    out = deliver(db, db.table(TABLE).insert(row).execute().data[0], cfgs, now)
     events.record(db, actor, "integration", summary=f"Test to {DESTINATIONS[name].label}: {out['status']}"
                   + (f" ({out.get('error')})" if out.get("error") else ""),
                   detail={"destination": name, "kind": "test", "status": out["status"]})
@@ -354,9 +319,9 @@ def save(db, name: str, body: dict, actor: str) -> dict:
     diff = {k: (old[k], new[k]) for k in FIELDS if old[k] != new[k]}
     if not diff:
         return old
-    db.table(CONFIG).upsert({"name": name, **new, "updated_by": actor,
-                             "updated_at": datetime.now(timezone.utc).isoformat()},
-                            on_conflict="name", returning=ReturnMethod.minimal).execute()
+    db.table(CONFIG).upsert({"kind": KIND, "target": "", "check_name": "", "name": name, "value": new,
+                             "updated_by": actor, "updated_at": datetime.now(timezone.utc).isoformat()},
+                            on_conflict="kind,target,check_name,name", returning=ReturnMethod.minimal).execute()
     label = DESTINATIONS[name].label
     events.record(db, actor, "integration",
                   summary=f"{label}: " + "; ".join(f"{k} {_fmt(a)} → {_fmt(b)}" for k, (a, b) in diff.items()),

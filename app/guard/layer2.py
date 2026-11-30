@@ -10,15 +10,15 @@ from postgrest.types import ReturnMethod
 
 from ..core.fetch import or_filter
 from ..core.severity import FAIL, WARN
-from . import delivery, messages
+from . import delivery, events, messages
 from .core import ERROR, PASS, iso_z
 from .registry import TARGETS
 
 logger = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("layer2_prompt.md")
 TARGET = "layer2"
-CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, NOTE_CHUNK = 40, 8, 3, 20, 200
-CANDIDATES, RENOTE_DAYS, NOTE_ROWS = 1000, 7, 5000
+CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, RENOTE_DAYS = 40, 8, 3, 20, 7
+ACTOR = "claude"
 LABELS = ("real_error", "expected", "needs_person")
 COLS = "fingerprint,target,check_name,key,period,severity,state,message,first_seen"
 
@@ -65,25 +65,17 @@ def recently_passed(db, now: datetime) -> bool:
     return bool(rows)
 
 
-def _recently_noted(db, fingerprints: list[str], since: str) -> set:
-    out = set()
-    for i in range(0, len(fingerprints), NOTE_CHUNK):
-        out |= {n["fingerprint"] for n in db.table("guard_note").select("fingerprint")
-                .in_("fingerprint", fingerprints[i:i + NOTE_CHUNK]).gte("created_at", since).execute().data or []}
-    return out
-
-
 def export(db, now: datetime | None = None) -> dict:
     now = now or datetime.now(timezone.utc)
     since = iso_z(now - timedelta(days=RENOTE_DAYS))
     rows: list = []
     for sev in (FAIL, WARN):
         if len(rows) < CAP:
-            q = or_filter(db.table("guard_finding").select(COLS).eq("severity", sev).in_("state", ["open", "regressed"]),
-                          f"muted_until.is.null,muted_until.lt.{iso_z(now)}")
-            candidates = q.order("first_seen", desc=True).limit(CANDIDATES).execute().data or []
-            noted = _recently_noted(db, [f["fingerprint"] for f in candidates], since)
-            rows += [f for f in candidates if f["fingerprint"] not in noted][:CAP - len(rows)]
+            q = (db.table("guard_finding").select(COLS).eq("severity", sev).in_("state", ["open", "regressed"])
+                 .is_("review->>reviewed_label", "null"))
+            q = or_filter(or_filter(q, f"muted_until.is.null,muted_until.lt.{iso_z(now)}"),
+                          f"review.is.null,review->>at.lt.{since}")
+            rows += q.order("first_seen", desc=True).limit(CAP - len(rows)).execute().data or []
     findings = [{**f, "evidence": _evidence(db, f)} for f in rows]
     return {"prompt_version": prompt_version(), "generated_at": now.isoformat(),
             "input_hash": _sha(json.dumps(findings, sort_keys=True, default=str), 16), "findings": findings}
@@ -107,12 +99,17 @@ def valid_notes(notes, exported: dict, model: str) -> list[dict]:
     return list(out.values())
 
 
-def ingest(db, notes, exported: dict, model: str) -> int:
+def ingest(db, notes, exported: dict, model: str, now: datetime | None = None) -> int:
     rows = valid_notes(notes, exported, model)
     if exported["findings"] and not rows:
         raise ValueError(f"0 valid notes for {len(exported['findings'])} findings")
-    if rows:
-        db.table("guard_note").insert(rows, returning=ReturnMethod.minimal).execute()
+    at = (now or datetime.now(timezone.utc)).isoformat()
+    for n in rows:
+        review = {k: v for k, v in n.items() if k != "fingerprint"} | {"at": at}
+        db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal) \
+            .eq("fingerprint", n["fingerprint"]).execute()
+        events.record(db, ACTOR, "review", fingerprints=[n["fingerprint"]],
+                      summary=f"{n['label']} · {n['explanation'][:200]}", detail=review)
     _record(db, PASS, None, len(rows))
     by_fp = {f["fingerprint"]: f for f in exported["findings"]}
     needs = [{**by_fp[n["fingerprint"]], **n} for n in rows if n["label"] == "needs_person"]
@@ -130,12 +127,13 @@ def fail(db, reason: str) -> None:
                          f"layer2-failed:{datetime.now(timezone.utc).date()}")
 
 
-def latest_notes(db, fingerprints: list[str]) -> dict:
-    out: dict = {}
-    for i in range(0, len(fingerprints), NOTE_CHUNK):
-        rows = (db.table("guard_note").select("id,fingerprint,label,explanation,evidence,reviewed_label,created_at")
-                .in_("fingerprint", fingerprints[i:i + NOTE_CHUNK]).order("id", desc=True).limit(NOTE_ROWS)
-                .execute().data or [])
-        for n in rows:
-            out.setdefault(n["fingerprint"], n)
-    return out
+def label(db, fp: str, actor: str, verdict: str, now: datetime) -> dict:
+    rows = db.table("guard_finding").select("review").eq("fingerprint", fp).limit(1).execute().data
+    review = rows[0]["review"] if rows else None
+    if not review:
+        raise LookupError("no Claude note on this finding")
+    review = {**review, "reviewed_label": verdict, "reviewed_by": actor, "reviewed_at": now.isoformat()}
+    db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal).eq("fingerprint", fp).execute()
+    events.record(db, actor, "label", fingerprints=[fp], summary=f"{verdict} (Claude said {review['label']})",
+                  detail={"label": verdict, "claude_label": review["label"]})
+    return review

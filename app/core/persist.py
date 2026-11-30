@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime, timedelta, timezone
 
 from postgrest.types import ReturnMethod
@@ -84,8 +83,6 @@ def store_all(db, row: dict) -> int | None:
 
 
 def record_run(db, result: dict) -> int | None:
-    if os.getenv("GUARD_STORE_ENABLED") != "1":
-        return None
     target = result.get("table_name") or "unknown"
     try:
         findings: dict[str, dict] = {}
@@ -104,15 +101,9 @@ def record_run(db, result: dict) -> int | None:
             "rows_scanned": int(result.get("total_rows") or 0),
             "findings": len(findings),
             "error": result.get("error"),
-            "git_sha": os.getenv("GIT_SHA"),
             "settings": result.get("settings") or {},
+            "checks": result.get("checks") or [],
         }).execute().data[0]["id"]
-        if result.get("checks"):
-            try:
-                db.table("guard_check_result").insert([{**c, "run_id": run_id} for c in result["checks"]],
-                                                       returning=ReturnMethod.minimal).execute()
-            except Exception:
-                logger.exception("guard_check_result insert failed for %s", target)
 
         now = datetime.now(timezone.utc)
         p = plan(findings, _special(db, target, now), _active(db, target, run_id) if result.get("alert") else None, now)
@@ -120,9 +111,6 @@ def record_run(db, result: dict) -> int | None:
             part = [{**r, "last_run_id": run_id} for r in p.upserts[i:i + CHUNK]]
             db.table("guard_finding").upsert(part, on_conflict="fingerprint",
                                              returning=ReturnMethod.minimal).execute()
-            db.table("guard_finding_seen").insert(
-                [{"run_id": run_id, "fingerprint": r["fingerprint"]} for r in part],
-                returning=ReturnMethod.minimal).execute()
         if result.get("full_scan") and result.get("status") != "error" and int(result.get("total_rows") or 0) > 0:
             _age_unseen(db, target, run_id, now)
 

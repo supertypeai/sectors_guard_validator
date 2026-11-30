@@ -63,7 +63,7 @@ def test_next_runs_respect_hours_and_weekdays():
 
 
 def test_exception_validation_and_event(client, auth_header, monkeypatch):
-    db = FakeDB(rows={"guard_exception": [{"id": 1}]})
+    db = FakeDB()
     monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
     body = {"actor": "ana", "target": "financials_annual", "check": "negative_debt",
             "match": {"symbol": "X.JK"}, "reason": "restated", "expires": "2027-05-01"}
@@ -72,5 +72,7 @@ def test_exception_validation_and_event(client, auth_header, monkeypatch):
     assert post({**body, "expires": "2020-01-01"}) == 422
     assert post({**body, "match": {}}) == 422
     assert post({**body, "match": {"close": 0}}) == 422
-    assert post(body) == 200
+    assert post(body) == 200 and post(body) == 200
+    stored = db.ops_for("guard_setting", "upsert")
+    assert stored[0]["kind"] == "exception" and stored[0]["name"] == stored[1]["name"]
     assert db.ops_for("guard_event", "insert")[0]["action"] == "exception_add"

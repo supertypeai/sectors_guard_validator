@@ -11,17 +11,13 @@ def test_record_run_stores_every_finding_and_finishes_last():
             for i in range(1201)]
     assert persist.record_run(db, {**RESULT, "anomalies": many}) == 7
     assert sum(len(p) for p in db.ops_for("guard_finding", "upsert")) == 1201
-    assert sum(len(p) for p in db.ops_for("guard_finding_seen", "insert")) == 1201
     run = db.ops_for("guard_run", "insert")[0]
     assert run["findings"] == 1201 and run["finished_at"] is None and run["status"] == "FAIL"
     assert db.calls[-1][0] == "guard_run" and "finished_at" in db.ops_for("guard_run", "update")[0]
 
 
-def test_record_run_never_raises_and_respects_flag(monkeypatch):
+def test_record_run_never_raises():
     assert persist.record_run(FakeDB(fail=True), RESULT) is None
-    monkeypatch.delenv("GUARD_STORE_ENABLED")
-    db = FakeDB()
-    assert persist.record_run(db, RESULT) is None and db.calls == []
 
 
 def test_legacy_row_truncates_large_payloads():

@@ -53,12 +53,7 @@ class DestinationIn(BaseModel):
 def save_destination(name: Name, body: DestinationIn):
     db, actor = get_supabase_client(), _need(body.actor, "actor")
     changes = body.model_dump(exclude={"actor"}, exclude_none=True)
-    try:
-        return _view(name, _guarded(delivery.save, db, name, changes, actor))
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(503, f"could not save; is the 2026-11-30 delivery migration applied? ({type(e).__name__})")
+    return _view(name, _guarded(delivery.save, db, name, changes, actor))
 
 
 class Actor(BaseModel):
@@ -78,11 +73,8 @@ def deliveries(destination: str | None = None, status: str | None = None, limit:
         q = q.eq("destination", destination)
     if status:
         q = q.eq("status", status)
-    try:
-        res = q.order("id", desc=True).range(offset, offset + limit - 1).execute()
-    except Exception:
-        return {"deliveries": [], "total": 0, "available": False}
-    return {"deliveries": res.data or [], "total": res.count or 0, "available": True}
+    res = q.order("id", desc=True).range(offset, offset + limit - 1).execute()
+    return {"deliveries": res.data or [], "total": res.count or 0}
 
 
 @integrations_router.post("/integrations/deliveries/{delivery_id}/retry")

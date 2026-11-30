@@ -9,6 +9,7 @@ from ..core.fetch import fetch_all
 from .registry import specs
 
 logger = logging.getLogger(__name__)
+KIND = "check"
 
 
 class SettingsStore:
@@ -19,8 +20,8 @@ class SettingsStore:
     @classmethod
     def load(cls, db) -> "SettingsStore":
         try:
-            return cls(fetch_all(lambda: db.table("guard_setting").select("target,check_name,name,value"),
-                                 order=("target", "check_name", "name")))
+            return cls(fetch_all(lambda: db.table("guard_setting").select("target,check_name,name,value")
+                                 .eq("kind", KIND), order=("target", "check_name", "name")))
         except Exception:
             logger.warning("guard_setting unavailable; using defaults", exc_info=True)
             return cls()
@@ -46,12 +47,9 @@ def save_setting(db, target: str, check: str, name: str, value, actor: str) -> d
     if spec is None:
         raise KeyError(f"{target}/{check}.{name}")
     new = spec.coerce(value)
-    key = {"target": target, "check_name": check, "name": name}
+    key = {"kind": KIND, "target": target, "check_name": check, "name": name}
     old = db.table("guard_setting").select("value").match(key).limit(1).execute().data
     db.table("guard_setting").upsert({**key, "value": new, "updated_by": actor,
                                       "updated_at": datetime.now(timezone.utc).isoformat()},
-                                     on_conflict="target,check_name,name", returning=ReturnMethod.minimal).execute()
-    old_value = old[0]["value"] if old else None
-    db.table("guard_setting_audit").insert({**key, "old_value": old_value, "new_value": new, "actor": actor},
-                                           returning=ReturnMethod.minimal).execute()
-    return {**key, "value": new, "old": old_value}
+                                     on_conflict="kind,target,check_name,name", returning=ReturnMethod.minimal).execute()
+    return {"target": target, "check_name": check, "name": name, "value": new, "old": old[0]["value"] if old else None}

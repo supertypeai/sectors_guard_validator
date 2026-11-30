@@ -49,7 +49,7 @@ def test_alert_plan_threshold_quiet_regression_and_cap():
 def sink(monkeypatch):
     out = {"updates": [], "enqueued": []}
     monkeypatch.setattr(delivery, "_update", lambda db, rid, values: out["updates"].append(values) or values)
-    monkeypatch.setattr(delivery, "_enqueue", lambda db, c, rows: out["enqueued"].extend(rows))
+    monkeypatch.setattr(delivery, "_enqueue", lambda db, rows: out["enqueued"].extend(rows))
     return out
 
 

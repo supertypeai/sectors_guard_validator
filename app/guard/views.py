@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from ..core.fetch import fetch_all, or_filter
 from ..core.severity import FAIL, INFO, WARN
+from . import expected
 from .core import WIB, iso_z, parse_ts
 from .lifecycle import ACTIVE, REPORTED
 from .registry import TARGETS, due
@@ -117,7 +118,7 @@ def overview(db, now: datetime) -> dict:
     for f in attention:
         counts[f["target"]][f["severity"]] += 1
     today = now.astimezone(WIB).date()
-    exceptions = db.table("guard_exception").select("expires").gte("expires", today.isoformat()).execute().data or []
+    exceptions = [e for e in expected.rows(db) if e["expires"] >= today.isoformat()]
     kpis = {
         "attention_fail": sum(f["severity"] == FAIL for f in attention),
         "attention_warn": sum(f["severity"] == WARN for f in attention),
@@ -249,8 +250,7 @@ def target_health(db, target: str, now: datetime) -> dict:
     for f in active:
         snoozed = (parse_ts(f["muted_until"]) or now) > now
         by_check[f["check_name"]]["snoozed" if snoozed else f["state"] if f["state"] != "open" else f["severity"]] += 1
-    exceptions = (db.table("guard_exception").select("id,check_name,match,reason,actor,expires").eq("target", target)
-                  .order("expires").execute().data or [])
+    exceptions = expected.rows(db, target)
     log = (db.table("guard_event").select("id,at,actor,action,check_name,summary,detail").eq("target", target)
            .order("id", desc=True).limit(15).execute().data or [])
     return {

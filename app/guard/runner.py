@@ -16,6 +16,7 @@ from .settings import SettingsStore
 logger = logging.getLogger(__name__)
 UPSTREAM_HOURS = 26
 SWEEP_WEEKDAY, SWEEP_HOUR_WIB = 6, 3
+PRUNE_HOUR_WIB = 3
 
 
 def _ms(t0: float) -> int:
@@ -116,7 +117,16 @@ async def run_due(db, now: datetime | None = None, store: bool = True) -> list[d
     results = [await run_target(db, t, now, store, full=sweep and t.windowed) for t in targets]
     if store:
         await asyncio.to_thread(deliver_due, db, now)
+        if local.hour == PRUNE_HOUR_WIB:
+            await asyncio.to_thread(prune, db)
     return results
+
+
+def prune(db) -> None:
+    try:
+        logger.info("guard_prune removed %s", db.rpc("guard_prune", {}).execute().data)
+    except Exception:
+        logger.exception("guard_prune failed")
 
 
 def deliver_due(db, now: datetime) -> None:

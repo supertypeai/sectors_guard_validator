@@ -61,7 +61,7 @@ async def test_run_target_records_error_skip_and_configured_severity():
     result = await run_target(db, Target("t", 1, "o", (), (Boom(), Late("late"), Late("off"))))
     assert {c["check_name"]: c["status"] for c in result["checks"]} == {"boom": "ERROR", "late": "WARN", "off": "SKIPPED"}
     assert result["status"] == "error" and [a["severity"] for a in result["anomalies"]] == ["WARN"]
-    assert db.ops_for("guard_check_result", "insert")[0][0]["run_id"] == 7
+    assert [c["check_name"] for c in db.ops_for("guard_run", "insert")[0]["checks"]] == ["boom", "late", "off"]
 
 
 @pytest.mark.asyncio

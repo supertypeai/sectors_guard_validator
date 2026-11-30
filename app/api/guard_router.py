@@ -10,9 +10,8 @@ from pydantic import BaseModel
 
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
-from ..guard import actions, delivery, events, layer2, views
+from ..guard import actions, delivery, events, expected, layer2, views
 from ..guard.core import WIB, parse_ts
-from ..guard.expected import COLS as EXCEPTION_COLS
 from ..guard.lifecycle import ACTIVE
 from ..guard.registry import LEGACY_SETTINGS, TARGETS, specs
 from ..guard.report import send_report
@@ -22,7 +21,7 @@ from ..guard.settings import SettingsStore, save_setting
 guard_router = APIRouter()
 logger = logging.getLogger(__name__)
 FINDING_COLS = ("fingerprint,target,check_name,key,period,severity,state,message,first_seen,last_seen,"
-                "muted_until,snooze_reason,ack_by,ack_at,ack_note,resolved_at")
+                "seen_count,muted_until,snooze_reason,ack_by,ack_at,ack_note,resolved_at,review")
 
 
 def _now() -> datetime:
@@ -126,13 +125,7 @@ def findings(view: str = "attention", severity: str | None = None, target: str |
     db = get_supabase_client()
     res = (f.apply(db.table("guard_finding").select(FINDING_COLS, count="exact"), _now())
            .order(f"{col}{'.desc' if desc else ''},fingerprint").range(offset, offset + limit).execute())
-    rows = res.data or []
-    try:
-        notes = layer2.latest_notes(db, [r["fingerprint"] for r in rows])
-    except Exception:
-        logger.warning("guard notes unavailable", exc_info=True)
-        notes = {}
-    return {"findings": [{**r, "note": notes.get(r["fingerprint"])} for r in rows], "total": res.count or 0}
+    return {"findings": res.data or [], "total": res.count or 0}
 
 
 @guard_router.get("/findings/groups")
@@ -148,12 +141,7 @@ def finding(fp: str):
     rows = db.table("guard_finding").select(FINDING_COLS).eq("fingerprint", fp).limit(1).execute().data
     if not rows:
         raise HTTPException(404, "finding not found")
-    notes = (db.table("guard_note").select("id,label,explanation,evidence,model,created_at,reviewed_label,"
-                                           "reviewed_by,reviewed_at")
-             .eq("fingerprint", fp).order("id", desc=True).limit(10).execute().data or [])
-    seen = (db.table("guard_finding_seen").select("run_id,guard_run(started_at,status)").eq("fingerprint", fp)
-            .order("run_id", desc=True).limit(30).execute().data or [])
-    log = (db.table("guard_event").select("id,at,actor,action,summary,detail").contains("fingerprints", [fp])
+    log =(db.table("guard_event").select("id,at,actor,action,summary,detail").contains("fingerprints", [fp])
            .order("id", desc=True).limit(50).execute().data or [])
     f = rows[0]
     related = []
@@ -161,7 +149,7 @@ def finding(fp: str):
         related = (db.table("guard_finding").select("fingerprint,target,check_name,severity,state,message,first_seen")
                    .contains("key", {"symbol": symbol}).in_("state", list(ACTIVE)).neq("fingerprint", fp)
                    .order("first_seen", desc=True).limit(20).execute().data or [])
-    return {"finding": f, "notes": notes, "seen": seen, "events": log, "related": related}
+    return {"finding": f, "events": log, "related": related}
 
 
 class Bulk(BaseModel):
@@ -185,19 +173,6 @@ def bulk(body: Bulk):
 
 class Actor(BaseModel):
     actor: str
-    note: str = ""
-
-
-class Snooze(Actor):
-    days: int = 7
-
-
-def _one(fp: str, action: str, body: Actor) -> dict:
-    out = _act(Bulk(actor=body.actor, action=action, fingerprints=[fp], note=body.note,
-                    days=getattr(body, "days", 7)))
-    if not out["rows"]:
-        raise HTTPException(404, "finding not found or already in that state")
-    return out["rows"][0]
 
 
 @guard_router.post("/events/{event_id}/undo")
@@ -256,46 +231,16 @@ def target_health(target: str):
     return _guarded(views.target_health, get_supabase_client(), target, _now())
 
 
-@guard_router.get("/sources")
-def sources():
-    return {t: {"columns": sorted(s["columns"]), "date_columns": sorted(s["date_columns"])}
-            for t, s in sorted(views.SOURCES.items())}
-
-
-@guard_router.post("/findings/{fp}/ack")
-def ack(fp: str, body: Actor):
-    return _one(fp, "ack", body)
-
-
-@guard_router.post("/findings/{fp}/resolve")
-def resolve(fp: str, body: Actor):
-    return _one(fp, "resolve", body)
-
-
-@guard_router.post("/findings/{fp}/snooze")
-def snooze(fp: str, body: Snooze):
-    return _one(fp, "snooze", body)
-
-
 class Review(BaseModel):
     actor: str
     label: str
 
 
-@guard_router.post("/notes/{note_id}/review")
-def review_note(note_id: int, body: Review):
+@guard_router.post("/findings/{fp}/review")
+def review_note(fp: str, body: Review):
     if body.label not in layer2.LABELS:
         raise HTTPException(422, f"label must be one of {list(layer2.LABELS)}")
-    actor, db = _need(body.actor, "actor"), get_supabase_client()
-    rows = (db.table("guard_note")
-            .update({"reviewed_label": body.label, "reviewed_by": actor, "reviewed_at": _now().isoformat()})
-            .eq("id", note_id).execute().data)
-    if not rows:
-        raise HTTPException(404, "note not found")
-    note = rows[0]
-    events.record(db, actor, "label", fingerprints=[note["fingerprint"]],
-                  summary=f"{body.label} (Claude said {note['label']})", detail={"note_id": note_id})
-    return note
+    return _guarded(layer2.label, get_supabase_client(), fp, _need(body.actor, "actor"), body.label, _now())
 
 
 class SettingChange(BaseModel):
@@ -319,12 +264,6 @@ def put_setting(body: SettingChange):
                   summary=f"{body.name} → {json.dumps(saved['value'])}",
                   detail={"name": body.name, "old": saved.get("old"), "new": saved["value"]})
     return saved
-
-
-@guard_router.get("/settings/audit")
-def settings_audit(limit: int = 50):
-    return {"changes": get_supabase_client().table("guard_setting_audit").select("*")
-            .order("at", desc=True).limit(min(limit, 500)).execute().data}
 
 
 @guard_router.post("/report")
@@ -351,8 +290,8 @@ def run_detail(run_id: int):
     rows = db.table("guard_run").select("*").eq("id", run_id).limit(1).execute().data
     if not rows:
         raise HTTPException(404, "run not found")
-    checks = db.table("guard_check_result").select("*").eq("run_id", run_id).order("check_name").execute().data
-    return {"run": rows[0], "checks": checks or []}
+    run = rows[0]
+    return {"run": run, "checks": sorted(run.pop("checks", None) or [], key=lambda c: c["check_name"])}
 
 
 def _hides(db, target: str, check: str, match: dict) -> int:
@@ -364,8 +303,8 @@ def _hides(db, target: str, check: str, match: dict) -> int:
 @guard_router.get("/exceptions")
 def exceptions():
     db = get_supabase_client()
-    rows = db.table("guard_exception").select(EXCEPTION_COLS).order("expires").execute().data or []
-    return {"exceptions": [{**r, "hides": _hides(db, r["target"], r["check_name"], r["match"])} for r in rows]}
+    return {"exceptions": [{**r, "hides": _hides(db, r["target"], r["check_name"], r["match"])}
+                           for r in expected.rows(db)]}
 
 
 def _match(raw) -> dict:
@@ -406,21 +345,18 @@ def add_exception(body: ExceptionIn):
     if not today < body.expires <= today + timedelta(days=731):
         raise HTTPException(422, "end date must be within the next two years")
     db = get_supabase_client()
-    row = db.table("guard_exception").insert({"target": body.target, "check_name": body.check, "match": match,
-                                              "reason": reason, "actor": actor,
-                                              "expires": body.expires.isoformat()}).execute().data[0]
+    row = expected.add(db, body.target, body.check, match, reason, actor, body.expires)
     events.record(db, actor, "exception_add", target=body.target, check=body.check,
-                  summary=f"{json.dumps(match)} until {body.expires} · {reason}", detail={"id": row.get("id")})
+                  summary=f"{json.dumps(match)} until {body.expires} · {reason}", detail={"id": row["id"]})
     return row
 
 
 @guard_router.post("/exceptions/{exc_id}/delete")
-def delete_exception(exc_id: int, body: Actor):
+def delete_exception(exc_id: str, body: Actor):
     actor, db = _need(body.actor, "actor"), get_supabase_client()
-    rows = db.table("guard_exception").delete().eq("id", exc_id).execute().data
-    if not rows:
+    r = expected.delete(db, exc_id)
+    if r is None:
         raise HTTPException(404, "exception not found")
-    r = rows[0]
     events.record(db, actor, "exception_delete", target=r["target"], check=r["check_name"],
                   summary=f"{json.dumps(r['match'])} · {r['reason']}", detail={"row": r})
     return r

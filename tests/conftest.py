@@ -3,7 +3,6 @@ import os
 os.environ["SUPABASE_URL"] = "https://example.supabase.co"
 os.environ["SUPABASE_KEY"] = "aaa.bbb.ccc"
 os.environ["BACKEND_API_TOKEN"] = "test-token"
-os.environ["GUARD_STORE_ENABLED"] = "1"
 os.environ["ENV_FILE"] = os.devnull
 
 import dotenv  # noqa: E402

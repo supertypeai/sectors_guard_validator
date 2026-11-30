@@ -46,8 +46,11 @@ def build(db, now: datetime | None = None) -> dict:
                             .gt("muted_until", iso_z(now)).lte("muted_until", iso_z(now + timedelta(days=7)))
                             .execute().data or [],
         "held_alerts": delivery.held_today(db, now),
-        "setting_changes": db.table("guard_setting_audit").select("target,check_name,name,old_value,new_value,actor,at")
-                           .gte("at", day).order("at", desc=True).execute().data or [],
+        "setting_changes": [{"target": e["target"], "check_name": e["check_name"], "name": e["detail"].get("name"),
+                             "old_value": e["detail"].get("old"), "new_value": e["detail"].get("new"),
+                             "actor": e["actor"], "at": e["at"]}
+                            for e in db.table("guard_event").select("target,check_name,actor,at,detail")
+                            .eq("action", "setting").gte("at", day).order("at", desc=True).execute().data or []],
         **_notes_section(db, [r for r in recent if r["target"] == LAYER2], day, week),
         "expected_expiring": [f"{e.target}/{e.check} {dict(e.match)} until {e.expires}"
                               for e in expected.expiring(expected.load(db), now.astimezone(WIB).date())],
@@ -58,23 +61,26 @@ def _layer2(db, runs: list, since: str) -> dict:
     last = runs[-1] if runs else None
     if last is None or last["status"] != PASS:
         return {"ok": False, "error": (last or {}).get("error") or "no run in 24h"}
-    notes = fetch_all(lambda: db.table("guard_note").select("id,fingerprint,label,explanation").gte("created_at", since),
-                      order=("id",))
+    rows = fetch_all(lambda: db.table("guard_finding").select("fingerprint,review").gte("review->>at", since),
+                     order=("fingerprint",))
+    notes = [{"fingerprint": r["fingerprint"], "label": r["review"]["label"],
+              "explanation": r["review"].get("explanation", "")} for r in rows]
     return {"ok": True, "labels": dict(Counter(n["label"] for n in notes)),
             "needs_person": [n for n in notes if n["label"] == "needs_person"][:10]}
 
 
 def _agreement(db, since: str) -> dict:
-    rows = fetch_all(lambda: db.table("guard_note").select("id,label,reviewed_label").gte("reviewed_at", since),
+    rows = fetch_all(lambda: db.table("guard_event").select("id,detail").eq("action", "label").gte("at", since),
                      order=("id",))
-    return {"agreed": sum(r["label"] == r["reviewed_label"] for r in rows), "reviewed": len(rows)}
+    return {"agreed": sum(r["detail"].get("label") == r["detail"].get("claude_label") for r in rows),
+            "reviewed": len(rows)}
 
 
 def _notes_section(db, runs: list, day: str, week: str) -> dict:
     try:
         return {"layer2": _layer2(db, runs, day), "agreement": _agreement(db, week)}
     except Exception as e:
-        logger.warning("guard_note unavailable", exc_info=True)
+        logger.warning("Claude notes unavailable", exc_info=True)
         return {"layer2": {"ok": False, "error": f"notes unavailable: {type(e).__name__}"},
                 "agreement": {"agreed": 0, "reviewed": 0}}
 

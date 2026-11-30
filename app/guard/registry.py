@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
-from .expected import OWNER
 from .rules import completeness, filings, financials, market, sgx, stock_page, text
+
+OWNER = "data-pipeline"
 
 TARGETS = {t.name: t for t in (
     Target("tier1_prices", 1, OWNER, (21, 23, 4), (
