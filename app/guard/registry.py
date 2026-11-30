@@ -3,15 +3,20 @@ from __future__ import annotations
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .expected import OWNER
-from .rules import completeness, filings, financials, market, stock_page, text
+from .rules import completeness, filings, financials, market, sgx, stock_page, text
 
 TARGETS = {t.name: t for t in (
     Target("tier1_prices", 1, OWNER, (21, 23, 4), (
         Freshness("idx_daily_data"),
         Freshness("index_daily_data"),
     ), "Today's prices are in by 21:00 WIB on trading days"),
-    Target("sgx_prices", 1, OWNER, (22,), (Freshness("sgx_daily_data", market="SGX", lag_days=2), *market.SGX_RULES),
+    Target("sgx_prices", 1, OWNER, (22,), (Freshness("sgx_daily_data", market="SGX", lag_days=2), *market.SGX_RULES,
+                                           *sgx.PRICE_RULES),
            "SGX prices are fresh, positive, plausible and without gaps"),
+    Target("sgx_stock_page", 2, OWNER, (11,), sgx.REPORT_RULES,
+           "SGX stock-page close, market cap and beta match their sources"),
+    Target("sgx_dividends", 2, OWNER, (11,), sgx.DIVIDEND_RULES, "SGX dividends are complete, current and plausible"),
+    Target("sgx_loads", 3, OWNER, (11,), sgx.LOAD_RULES, "SGX feeds keep landing on their cadence"),
     Target("idx_trading", 1, OWNER, (22,), market.IDX_RULES, "No IDX price gaps; untraded stocks are suspended"),
     Target("filings", 2, OWNER, (7,), filings.RULES, "Filing prices sit within the day's trading range"),
     Target("dividends", 2, OWNER, (6,), completeness.DIVIDEND_RULES, "Dividends land and yields are sane",

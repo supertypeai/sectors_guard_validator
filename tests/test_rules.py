@@ -4,7 +4,7 @@ import pytest
 
 from app.guard.core import RunContext
 from app.guard.rules import completeness as comp
-from app.guard.rules import filings, market, stock_page, text
+from app.guard.rules import filings, market, sgx, stock_page, text
 from app.guard.rules import financials as fin
 
 def found(check, data, ctx=None):
@@ -77,6 +77,15 @@ def test_price_gap_fires_on_a_hole_unless_a_recent_suspension_covers_it():
     assert not found(check, {**data, "prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30))})
 
 
+def test_sgx_trailing_gap_skips_inactive_or_suspended_listings():
+    data = {"prices": prices("A.SI", date(2026, 9, 1), date(2026, 10, 1)) + prices("B.SI", date(2026, 9, 1),
+                                                                                    date(2026, 10, 30)), "listing": []}
+    check = rule(market.SGX_RULES, "price_gap")
+    assert [h["symbol"] for h in found(check, data)] == ["A.SI"]
+    off = [{"symbol": "A.SI", "is_active": True, "is_suspended": True}]
+    assert not found(check, {**data, "listing": off})
+
+
 def test_close_positive_groups_by_symbol():
     rows = [{"symbol": "X.SI", "date": d, "close": 0} for d in ("2026-01-02", "2026-01-05")]
     assert [h["symbol"] for h in found(market.SGX_RULES[0], {"prices": rows})] == ["X.SI"]
@@ -144,4 +153,27 @@ REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price
 ])
 def test_stock_page_fail_rules(name, data, bad):
     check = rule(stock_page.RULES, name)
+    assert not found(check, data) and found(check, {**data, **bad})
+
+
+SGX_REPORT = {"symbol": "A.SI", "close": {"2026-11-25": 1.0, "2026-11-26": 1.0}, "beta": 0.8,
+              "beta_as_of": "2026-11-26", "dividend_ttm": 0.1, "pe": 12.0}
+
+
+@pytest.mark.parametrize("rules,name,data,bad", [
+    (sgx.REPORT_RULES, "report_close_behind", {"report": [SGX_REPORT], "daily": [{"symbol": "A.SI", "date": "2026-11-26"}]},
+     {"daily": [{"symbol": "A.SI", "date": "2026-11-27"}]}),
+    (sgx.REPORT_RULES, "beta_source", {"report": [SGX_REPORT], "beta": [{"symbol": "A.SI", "beta_adj": 0.8}]},
+     {"beta": [{"symbol": "A.SI", "beta_adj": None}]}),
+    (sgx.REPORT_RULES, "beta_stale", {"report": [SGX_REPORT]}, {"report": [{**SGX_REPORT, "beta_as_of": "2026-11-24"}]}),
+    (sgx.REPORT_RULES, "non_finite", {"report": [SGX_REPORT]}, {"report": [{**SGX_REPORT, "pe": "NaN"}]}),
+    (sgx.DIVIDEND_RULES, "dividend_ttm_sum", {"report": [SGX_REPORT], "dividends": [
+        {"symbol": "A.SI", "date": "2026-05-01", "dividend": 0.1}, {"symbol": "A.SI", "date": "2026-11-27", "dividend": 1}]},
+     {"dividends": [{"symbol": "A.SI", "date": "2026-05-01", "dividend": 0.1},
+                    {"symbol": "A.SI", "date": "2026-08-01", "dividend": 0.1}]}),
+    (sgx.LOAD_RULES, "age:index_daily_data:STI", {"rows": [{"date": "2026-11-25"}]}, {"rows": [{"date": "2026-11-20"}]}),
+    (sgx.LOAD_RULES, "age:sgx_news", {"rows": [{"timestamp": "2026-11-26T10:00:00"}]}, {"rows": []}),
+])
+def test_sgx_fail_rules(rules, name, data, bad):
+    check = rule(rules, name)
     assert not found(check, data) and found(check, {**data, **bad})

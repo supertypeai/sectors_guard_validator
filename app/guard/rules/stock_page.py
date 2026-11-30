@@ -120,8 +120,8 @@ def _bad(v) -> bool:
 
 
 def non_finite(data, ctx, s):
-    for key in ("report", "metrics"):
-        for r in data[key]:
+    for key, rs in data.items():
+        for r in rs:
             cols = sorted(k for k, v in r.items() if _bad(v))
             if cols:
                 yield hit(f"{r['symbol']}: Infinity or NaN in {cols}", symbol=r["symbol"], field=key)

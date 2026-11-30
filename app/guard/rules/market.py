@@ -14,6 +14,7 @@ SGX_DAILY = Load("sgx_daily_data", "symbol,date,close", "date", days=45, sweep_d
 SGX_NONPOSITIVE = Load("sgx_daily_data", "symbol,date,close", filters=(("lte", "close", 0),), empty_ok=True)
 SUSPENSIONS = Load("idx_suspension", "symbol,suspension_date", empty_ok=True)
 SPLITS = Load("sgx_stock_split", "symbol,date", empty_ok=True)
+SGX_LISTING = Load("sgx_companies", "symbol,is_active,is_suspended")
 UNIVERSE = Load("idx_company_report", "symbol")
 
 
@@ -70,6 +71,7 @@ def gaps(market: str):
             return
         cal, first, latest = TradingCalendar.for_market(market), all_days[0], all_days[-1]
         susp, by = group(data.get("suspensions", ())), group(data["prices"])
+        off = {c["symbol"] for c in data.get("listing", ()) if not c["is_active"] or c["is_suspended"]}
         for sym in sorted(set(by) | {u["symbol"] for u in data.get("universe", ())}):
             dates, traded = _days(by.get(sym, ())), _traded(by.get(sym, ()))
             if not dates:
@@ -77,7 +79,7 @@ def gaps(market: str):
                     yield hit(f"{sym}: listed but no {market} prices since {first}", symbol=sym)
                 continue
             spans = [(a, b, a.isoformat()) for a, b in zip(dates, dates[1:])]
-            if dates[-1] < latest:
+            if dates[-1] < latest and sym not in off:
                 spans.append((dates[-1], latest + timedelta(days=1), None))
             for a, b, period in spans:
                 missing = cal.trading_days_between(a, b)
@@ -108,7 +110,7 @@ SGX_RULES = (
     Rule("extreme_move", {"prices": SGX_DAILY, "splits": SPLITS}, extreme_move, WARN,
          {"lookback_rows": Setting(5, 1, 20), "up_ratio": Setting(6.0, 1.5, 100.0),
           "down_ratio": Setting(0.17, 0.001, 0.9), "tick_max": Setting(0.005, 0.0, 1.0)}),
-    Rule("price_gap", {"prices": SGX_DAILY}, gaps("SGX"), FAIL, GAP),
+    Rule("price_gap", {"prices": SGX_DAILY, "listing": SGX_LISTING}, gaps("SGX"), FAIL, GAP),
 )
 IDX_RULES = (
     Rule("price_gap", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "universe": UNIVERSE}, gaps("IDX"), FAIL, GAP),

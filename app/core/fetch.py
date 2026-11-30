@@ -43,6 +43,13 @@ ORDER_KEYS = {
     "idx_institution_transactions": ("symbol", "date"),
     "sgx_daily_data": ("symbol", "date"),
     "sgx_stock_split": ("symbol", "date"),
+    "sgx_beta": ("symbol",),
+    "sgx_dividend": ("symbol", "date"),
+    "sgx_upcoming_dividend": ("reference",),
+    "sgx_short_sell": ("name", "date"),
+    "sgx_news": ("id",),
+    "sgx_financials_annual": ("symbol", "financial_year"),
+    "sgx_institutional_flow": ("symbol", "date", "investor_type"),
 }
 
 
