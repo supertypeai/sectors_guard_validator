@@ -101,6 +101,9 @@ class Email(Destination):
     def connection(self, cfg):
         return {**super().connection(cfg), "sender": _env("DEFAULT_FROM_EMAIL") or None}
 
+    def describe(self, cfg):
+        return {**super().describe(cfg), "target": {**(cfg.get("target") or {}), "recipients": self.recipients(cfg)}}
+
     @staticmethod
     def html(msg: Message) -> str:
         items = "".join(f"<li style='margin:2px 0'>{html.escape(line.removeprefix('- '))}</li>" for line in msg.lines)

@@ -21,7 +21,10 @@ def f(fp, sev="FAIL", state="open"):
     return {"fingerprint": fp, "severity": sev, "state": state, "check_name": "c", "message": fp}
 
 
-def test_email_is_backup_unless_nothing_else_subscribes():
+def test_email_is_backup_unless_nothing_else_subscribes(monkeypatch):
+    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+    assert delivery.route(cfgs(), "alert") == ["email"]
+    monkeypatch.setenv("ALERT_WEBHOOK_URL", "http://hook")
     assert delivery.route(cfgs(), "alert") == ["webhook"]
     assert delivery.route(cfgs(webhook={"enabled": False}), "alert") == ["email"]
     assert delivery.route(cfgs(webhook={"mode": "digest"}), "alert") == ["email"]

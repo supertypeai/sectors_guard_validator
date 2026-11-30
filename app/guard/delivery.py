@@ -41,8 +41,10 @@ _cache: dict = {}
 
 
 def default(name: str) -> dict:
-    return {"name": name, "min_severity": FAIL, "mode": "immediate", "digest_hour": 9, "stored": False,
-            **DEFAULTS[name]}
+    out = {"name": name, "min_severity": FAIL, "mode": "immediate", "digest_hour": 9, "stored": False, **DEFAULTS[name]}
+    if name == "webhook":
+        out["enabled"] = DESTINATIONS[name].missing(ALERT, out) is None
+    return out
 
 
 def load(db, fresh: bool = False) -> dict:
@@ -96,13 +98,20 @@ def _insert(db, rows: list[dict]) -> None:
                                returning=ReturnMethod.minimal).execute()
 
 
+def _send_direct(cfgs: dict, name: str, raw: dict, key: str) -> bool:
+    try:
+        DESTINATIONS[name].send(Message.from_json(raw), cfgs[name], key)
+        return True
+    except Exception:
+        logger.warning("direct %s delivery failed", name, exc_info=True)
+        return False
+
+
 def _fallback(cfgs: dict, rows: list[dict]) -> None:
     for r in rows:
-        if r["status"] == "pending":
-            try:
-                DESTINATIONS[r["destination"]].send(Message.from_json(r["message"]), cfgs[r["destination"]], r["dedupe_key"])
-            except Exception:
-                logger.warning("direct %s delivery failed", r["destination"], exc_info=True)
+        if r["status"] == "pending" and not _send_direct(cfgs, r["destination"], r["message"], r["dedupe_key"]):
+            for name in backups(cfgs, r["event"], r["destination"]):
+                _send_direct(cfgs, name, r["message"], r["dedupe_key"])
 
 
 def _enqueue(db, cfgs: dict, rows: list[dict]) -> None:

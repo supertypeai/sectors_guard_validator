@@ -42,8 +42,9 @@ def url(path: str) -> str:
     return settings.frontend_url.rstrip("/") + path
 
 
-def _clip(text, n: int = 200) -> str:
-    return " ".join(str(text or "").translate({ord(c): " " for c in "<>@*~`|"}).split())[:n]
+def _clip(text, n: int = 200, plain: bool = False) -> str:
+    text = str(text or "")
+    return " ".join((text.translate({ord(c): " " for c in "<>@*~`|"}) if plain else text).split())[:n]
 
 
 def _top(severities) -> str | None:
@@ -84,7 +85,7 @@ def digest(r: dict, floor: str = FAIL) -> Message:
     l2, agree = r["layer2"], r["agreement"]
     if l2["ok"]:
         lines.append("Claude review: " + (", ".join(f"{k} {v}" for k, v in sorted(l2["labels"].items())) or "no notes"))
-        lines += [f"  needs a person: {n['fingerprint'][:10]} {_clip(n['explanation'], 160)}" for n in l2["needs_person"]]
+        lines += [f"  needs a person: {n['fingerprint'][:10]} {_clip(n['explanation'], 160, True)}" for n in l2["needs_person"]]
     else:
         lines.append(f"Claude review not run: {_clip(l2['error'])}")
     if agree["reviewed"]:
@@ -103,14 +104,14 @@ def reported(f: dict, actor: str, details: str = "") -> Message:
     if f.get("period"):
         lines.append(f"Period: {f['period']}")
     if details:
-        lines.append(f"Details: {_clip(details, 1500)}")
-    return Message(REPORTED, f"[Sectors Guard] Reported: {_clip(f['message'], 150)}", lines, f["severity"],
+        lines.append(f"Details: {_clip(details, 1500, True)}")
+    return Message(REPORTED, f"[Sectors Guard] Reported: {_clip(f['message'], 150, True)}", lines, f["severity"],
                    url(f"/findings?source=reported&box=all&fp={f['fingerprint']}"), [f["fingerprint"]],
                    {"target": f["target"], "reporter": actor})
 
 
 def review(notes: list[dict]) -> Message:
-    lines = [f"- {n.get('target', '')} / {n.get('check_name', '')}: {_clip(n['explanation'], 240)}" for n in notes[:SHOW]]
+    lines = [f"- {n.get('target', '')} / {n.get('check_name', '')}: {_clip(n['explanation'], 240, True)}" for n in notes[:SHOW]]
     return Message(REVIEW, f"[Sectors Guard] Claude review: {len(notes)} finding(s) need a person",
                    _more(lines, len(notes)), WARN, url("/claude"), [n["fingerprint"] for n in notes],
                    {"count": len(notes)})
