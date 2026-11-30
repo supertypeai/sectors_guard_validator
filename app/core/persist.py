@@ -7,8 +7,8 @@ from datetime import datetime, timedelta, timezone
 
 from postgrest.types import ReturnMethod
 
-from ..guard.alerts import notify
 from ..guard.core import iso_z
+from ..guard.delivery import enqueue_alert
 from ..guard.lifecycle import ACTIVE, REGRESS_DAYS, REPORTED, plan
 from .fetch import fetch_all, or_filter
 from .fingerprint import to_finding
@@ -128,7 +128,7 @@ def record_run(db, result: dict) -> int | None:
 
         db.table("guard_run").update({"finished_at": _now()}).eq("id", run_id).execute()
         try:
-            notify(db, target, p.alertable, result.get("owner"))
+            enqueue_alert(db, target, p.alertable, result.get("owner"), now)
         except Exception:
             logger.exception("alert failed for %s", target)
         return run_id

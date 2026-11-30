@@ -10,7 +10,7 @@ from postgrest.types import ReturnMethod
 
 from ..core.fetch import or_filter
 from ..core.severity import FAIL, WARN
-from .alerts import post
+from . import delivery, messages
 from .core import ERROR, PASS, iso_z
 from .registry import TARGETS
 
@@ -114,6 +114,10 @@ def ingest(db, notes, exported: dict, model: str) -> int:
     if rows:
         db.table("guard_note").insert(rows, returning=ReturnMethod.minimal).execute()
     _record(db, PASS, None, len(rows))
+    by_fp = {f["fingerprint"]: f for f in exported["findings"]}
+    needs = [{**by_fp[n["fingerprint"]], **n} for n in rows if n["label"] == "needs_person"]
+    if needs:
+        delivery.publish(db, messages.review(needs), f"review:{exported['input_hash']}")
     return len(rows)
 
 
@@ -122,7 +126,8 @@ def fail(db, reason: str) -> None:
     recent = (db.table("guard_run").select("status").eq("target", TARGET).order("id", desc=True)
               .limit(PAGE_AFTER).execute().data or [])
     if len(recent) == PAGE_AFTER and all(r["status"] == ERROR for r in recent):
-        post(f"[Sectors Guard] Layer 2 failed {PAGE_AFTER} days in a row: {reason[:300]}")
+        delivery.publish(db, messages.system(f"Claude review failed {PAGE_AFTER} days in a row: {reason[:300]}"),
+                         f"layer2-failed:{datetime.now(timezone.utc).date()}")
 
 
 def latest_notes(db, fingerprints: list[str]) -> dict:

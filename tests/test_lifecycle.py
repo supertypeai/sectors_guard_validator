@@ -3,7 +3,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.core import persist
-from app.guard import alerts
 from app.guard.lifecycle import plan
 from tests.fakes import FakeDB
 
@@ -42,11 +41,3 @@ def test_only_full_successful_scans_auto_resolve(extra, updates):
     persist.record_run(db, {"table_name": "t", "status": "flagged", "total_rows": 5,
                             "anomalies": [{"type": "x", "symbol": "S", "severity": "flagged", "message": "m"}], **extra})
     assert len(db.ops_for("guard_finding", "update")) == updates
-
-
-def test_alert_cap_holds_back_and_records(monkeypatch):
-    posted = []
-    monkeypatch.setattr(alerts, "post", lambda text, report=None: posted.append(text) or True)
-    db = FakeDB(rows={"guard_alert": [{}, {}, {}]})
-    alerts.notify(db, "t", [{"fingerprint": "a", "check_name": "c", "message": "m"}])
-    assert posted == [] and db.ops_for("guard_alert", "insert")[0]["delivered"] is False

@@ -35,6 +35,6 @@ def test_export_asks_for_fail_before_warn_skips_recent_notes_and_caps():
 @pytest.mark.parametrize("statuses,paged", [(["ERROR"] * 3, True), (["ERROR", "ERROR", "PASS"], False)])
 def test_fail_pages_only_after_three_errors_in_a_row(monkeypatch, statuses, paged):
     sent = []
-    monkeypatch.setattr(layer2, "post", sent.append)
+    monkeypatch.setattr(layer2.delivery, "publish", lambda db, msg, key: sent.append(msg))
     layer2.fail(FakeDB(rows={"guard_run": [{"status": s} for s in statuses]}), "boom")
     assert bool(sent) == paged

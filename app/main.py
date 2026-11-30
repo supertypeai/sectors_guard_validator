@@ -8,6 +8,7 @@ from app.auth import verify_bearer_token
 
 from app.api.routes import validation_router, dashboard_router
 from app.api.guard_router import guard_router
+from app.api.integrations_router import integrations_router
 from app.api.mcp_router import mcp_router
 from app.api.sheet_router import router as sheet_router
 from app.api.sheet_router import ensure_sheet_cache_on_start
@@ -71,6 +72,8 @@ app.include_router(dashboard_router, prefix="/api/dashboard", tags=["dashboard"]
                    dependencies=[Depends(verify_bearer_token)])
 app.include_router(sheet_router, dependencies=[Depends(verify_bearer_token)])
 app.include_router(guard_router, prefix="/api/guard", tags=["guard"], dependencies=[Depends(verify_bearer_token)])
+app.include_router(integrations_router, prefix="/api/guard", tags=["guard"],
+                   dependencies=[Depends(verify_bearer_token)])
 app.include_router(mcp_router, tags=["mcp"], dependencies=[Depends(verify_bearer_token)])
 
 @app.on_event("startup")

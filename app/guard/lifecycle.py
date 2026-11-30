@@ -37,6 +37,6 @@ def plan(findings: dict, special: dict, active: set | None, now: datetime) -> Pl
         out.upserts.append(row)
         is_new = active is not None and (fp not in active or prev.get("state") == "resolved")
         muted = (parse_ts(prev.get("muted_until")) or now) > now
-        if is_new and sev == FAIL and state != "acknowledged" and not muted:
+        if is_new and sev in (FAIL, WARN) and state != "acknowledged" and not muted:
             out.alertable.append(row)
     return out

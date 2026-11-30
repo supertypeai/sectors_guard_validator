@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 
 from ..core.fingerprint import KEY_FIELDS, fingerprint
 from ..core.severity import FAIL, INFO, WARN
-from . import events
+from . import delivery, events, messages
 from .core import parse_ts
 from .lifecycle import ACTIVE, REPORTED
 from .registry import TARGETS
@@ -172,11 +172,12 @@ def report(db, actor: str, target: str, message: str, severity: str, key: dict, 
             comment(db, actor, details, fp, None, None)
         return {"fingerprint": fp, "created": False, "state": existing[0]["state"], "event_id": None}
     iso = now.isoformat()
-    db.table("guard_finding").upsert({
-        "fingerprint": fp, "target": target, "check_name": REPORTED, "key": key, "period": period,
-        "severity": severity, "message": message[:500], "state": "open", "first_seen": iso, "last_seen": iso,
-        "muted_until": None, "ack_by": None, "ack_at": None, "ack_note": None, "resolved_at": None, "clean_runs": 0,
-    }).execute()
+    row = {"fingerprint": fp, "target": target, "check_name": REPORTED, "key": key, "period": period,
+           "severity": severity, "message": message[:500], "state": "open", "first_seen": iso, "last_seen": iso,
+           "muted_until": None, "ack_by": None, "ack_at": None, "ack_note": None, "resolved_at": None, "clean_runs": 0}
+    db.table("guard_finding").upsert(row).execute()
     event_id = events.record(db, actor, "report", target=target, check=REPORTED, fingerprints=[fp],
                              summary=f"{severity} · {message[:200]}", detail={"details": details[:4000]})
+    if delivery.publish(db, messages.reported(row, actor, details), f"reported:{fp}:{iso}", now):
+        delivery.kick(db)
     return {"fingerprint": fp, "created": True, "state": "open", "event_id": event_id}

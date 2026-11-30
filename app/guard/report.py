@@ -5,10 +5,9 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from ..core.fetch import fetch_all, or_filter
-from ..core.severity import FAIL
-from .alerts import post
+from ..core.severity import FAIL, WARN
 from .core import PASS, WIB, iso_z, parse_ts
-from . import expected
+from . import delivery, expected
 from .layer2 import TARGET as LAYER2
 from .lifecycle import ACTIVE
 
@@ -28,7 +27,7 @@ def build(db, now: datetime | None = None) -> dict:
     runs = [r for r in all_runs if r["target"] != LAYER2]
     finished = [r for r in recent if r["target"] != LAYER2]
     urgent = fetch_all(lambda: or_filter(
-        findings().select(FINDING_COLS).eq("severity", FAIL).in_("state", ["open", "regressed"]),
+        findings().select(FINDING_COLS).in_("severity", [FAIL, WARN]).in_("state", ["open", "regressed"]),
         f"state.eq.regressed,first_seen.gt.{day}"), order=("fingerprint",))
     open_targets = fetch_all(lambda: findings().select("target").in_("state", list(ACTIVE)), order=("fingerprint",))
     return {
@@ -38,25 +37,21 @@ def build(db, now: datetime | None = None) -> dict:
         "errored_targets": sorted({r["target"] for r in finished if r["status"] == "ERROR"}),
         "snoozes_expired": findings().select(FINDING_COLS).in_("state", list(ACTIVE))
                            .gt("muted_until", day).lte("muted_until", iso_z(now)).execute().data or [],
-        "new_or_regressed_fail": [f for f in urgent if (parse_ts(f["muted_until"]) or now) <= now],
+        **{f"new_or_regressed_{sev.lower()}": [f for f in urgent if f["severity"] == sev
+                                               and (parse_ts(f["muted_until"]) or now) <= now] for sev in (FAIL, WARN)},
         "open_by_target": dict(Counter(r["target"] for r in open_targets).most_common()),
         "older_than_14d": findings().select("fingerprint", count="exact").in_("state", list(ACTIVE))
                           .lt("first_seen", fortnight).limit(1).execute().count or 0,
         "snoozes_expiring": findings().select(FINDING_COLS).in_("state", list(ACTIVE))
                             .gt("muted_until", iso_z(now)).lte("muted_until", iso_z(now + timedelta(days=7)))
                             .execute().data or [],
-        "undelivered_alerts": db.table("guard_alert").select("target,fingerprints")
-                              .eq("delivered", False).gte("sent_at", day).execute().data or [],
+        "held_alerts": delivery.held_today(db, now),
         "setting_changes": db.table("guard_setting_audit").select("target,check_name,name,old_value,new_value,actor,at")
                            .gte("at", day).order("at", desc=True).execute().data or [],
         **_notes_section(db, [r for r in recent if r["target"] == LAYER2], day, week),
         "expected_expiring": [f"{e.target}/{e.check} {dict(e.match)} until {e.expires}"
                               for e in expected.expiring(expected.load(db), now.astimezone(WIB).date())],
     }
-
-
-def _plain(text: str) -> str:
-    return " ".join(str(text).translate({ord(c): " " for c in "<>@*_~`|"}).split())
 
 
 def _layer2(db, runs: list, since: str) -> dict:
@@ -84,31 +79,6 @@ def _notes_section(db, runs: list, day: str, week: str) -> dict:
                 "agreement": {"agreed": 0, "reviewed": 0}}
 
 
-def to_text(r: dict) -> str:
-    red = r["new_or_regressed_fail"] or r["errored_targets"] or r["snoozes_expired"]
-    lines = [f"[Sectors Guard daily] {'RED' if red else 'GREEN'}: guard ran {r['targets_ran']} of {r['targets_known']} targets"]
-    lines += [f"Snooze ended: {f['target']} / {f['check_name']}: {f['message'][:160]}" for f in r["snoozes_expired"]]
-    if r["errored_targets"]:
-        lines.append("Errored: " + ", ".join(r["errored_targets"]))
-    lines += [f"FAIL {f['target']} / {f['check_name']}: {f['message'][:160]}" for f in r["new_or_regressed_fail"][:15]]
-    if r["undelivered_alerts"]:
-        lines.append(f"Alerts held back by the daily cap: {sum(len(a['fingerprints']) for a in r['undelivered_alerts'])} finding(s)")
-    lines.append("Open: " + (", ".join(f"{t} {n}" for t, n in list(r["open_by_target"].items())[:10]) or "none"))
-    lines.append(f"Open > 14 days: {r['older_than_14d']}; snoozes expiring this week: {len(r['snoozes_expiring'])}")
-    lines += [f"Setting {c['target']}/{c['check_name']}.{c['name']}: {c['old_value']} -> {c['new_value']} by {c['actor']}"
-              for c in r["setting_changes"]]
-    l2, agree = r["layer2"], r["agreement"]
-    if l2["ok"]:
-        lines.append("Layer 2: " + (", ".join(f"{k} {v}" for k, v in sorted(l2["labels"].items())) or "no notes"))
-        lines += [f"  needs a person: {n['fingerprint'][:10]} {_plain(n['explanation'])[:160]}" for n in l2["needs_person"]]
-    else:
-        lines.append(f"Layer 2 not run: {str(l2['error'])[:200]}")
-    if agree["reviewed"]:
-        lines.append(f"Layer 2 spot checks this week: {agree['agreed']} of {agree['reviewed']} agreed")
-    lines += [f"Never-flag entry expiring: {e}" for e in r["expected_expiring"]]
-    return "\n".join(lines)
-
-
 def send_report(db, now: datetime | None = None) -> dict:
-    r = build(db, now)
-    return {"delivered": post(to_text(r), r), "report": r}
+    now = now or datetime.now(timezone.utc)
+    return {"destinations": delivery.enqueue_digests(db, now, build, force=True), "sent": delivery.dispatch(db, now)}

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
-from ..guard import actions, events, layer2, views
+from ..guard import actions, delivery, events, layer2, views
 from ..guard.core import WIB, parse_ts
 from ..guard.expected import COLS as EXCEPTION_COLS
 from ..guard.lifecycle import ACTIVE
@@ -65,6 +65,7 @@ async def run(req: RunRequest):
         raise HTTPException(404, f"unknown targets: {unknown}")
     db = get_supabase_client()
     results = [await run_target(db, TARGETS[n]) for n in req.targets]
+    delivery.kick(db)
     for r in results:
         events.record(db, req.actor, "run", target=r["table_name"],
                       summary=f"{r['status']} · {r['anomalies_count']} FAIL · {len(r['anomalies'])} findings",

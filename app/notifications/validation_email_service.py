@@ -18,6 +18,8 @@ from email.mime.text import MIMEText
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..database.connection import get_supabase_client
+from ..guard import delivery
+from ..guard.destinations import DESTINATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,9 @@ class ValidationEmailService:
         """
         try:
             explicit_recipients = bool(recipient_emails)
+            if not explicit_recipients and delivery.legacy_recipients(self.supabase) is None:
+                logger.info(f"Legacy validator emails are off in Integrations; skipping {table_name}")
+                return True
             if not recipient_emails:
                 recipient_emails = await self._get_email_recipients(table_name)
             
@@ -1135,11 +1140,7 @@ class ValidationEmailService:
             return self._get_default_recipients()
     
     def _get_default_recipients(self) -> List[str]:
-        """Get default email recipients from environment variables"""
-        recipients_str = os.getenv("DEFAULT_EMAIL_RECIPIENTS", "")
-        if recipients_str:
-            return [email.strip() for email in recipients_str.split(",") if email.strip()]
-        return []
+        return DESTINATIONS["email"].recipients(delivery.load(self.supabase)["email"])
 
     def _cooldown_elapsed(self, table_name: str) -> bool:
         """True if no alert for table_name was sent within ALERT_COOLDOWN_HOURS."""

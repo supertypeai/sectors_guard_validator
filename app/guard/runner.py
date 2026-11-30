@@ -10,13 +10,12 @@ from ..core.severity import FAIL, WARN, legacy_status
 from .core import ERROR, NO_DATA, PASS, SKIPPED, WIB, RunContext, iso_z
 from . import expected
 from .registry import TARGETS, due
-from .report import send_report
+from . import delivery, report
 from .settings import SettingsStore
 
 logger = logging.getLogger(__name__)
 UPSTREAM_HOURS = 26
 SWEEP_WEEKDAY, SWEEP_HOUR_WIB = 6, 3
-REPORT_HOUR_WIB = 9
 
 
 def _ms(t0: float) -> int:
@@ -115,6 +114,14 @@ async def run_due(db, now: datetime | None = None, store: bool = True) -> list[d
     if sweep:
         targets += [t for t in TARGETS.values() if t.windowed and t not in targets]
     results = [await run_target(db, t, now, store, full=sweep and t.windowed) for t in targets]
-    if store and local.hour == REPORT_HOUR_WIB:
-        await asyncio.to_thread(send_report, db, now)
+    if store:
+        await asyncio.to_thread(deliver_due, db, now)
     return results
+
+
+def deliver_due(db, now: datetime) -> None:
+    try:
+        delivery.enqueue_digests(db, now, report.build)
+        delivery.dispatch(db)
+    except Exception:
+        logger.exception("delivery failed")
