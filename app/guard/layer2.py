@@ -104,14 +104,16 @@ def ingest(db, notes, exported: dict, model: str, now: datetime | None = None) -
     if exported["findings"] and not rows:
         raise ValueError(f"0 valid notes for {len(exported['findings'])} findings")
     at = (now or datetime.now(timezone.utc)).isoformat()
+    by_fp = {f["fingerprint"]: f for f in exported["findings"]}
     for n in rows:
         review = {k: v for k, v in n.items() if k != "fingerprint"} | {"at": at}
+        f = by_fp[n["fingerprint"]]
         db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal) \
             .eq("fingerprint", n["fingerprint"]).execute()
-        events.record(db, ACTOR, "review", fingerprints=[n["fingerprint"]],
-                      summary=f"{n['label']} · {n['explanation'][:200]}", detail=review)
+        events.record(db, ACTOR, "review", target=f.get("target"), check=f.get("check_name"),
+                      fingerprints=[n["fingerprint"]], summary=f"{n['label']} · {n['explanation'][:200]}",
+                      detail=review)
     _record(db, PASS, None, len(rows))
-    by_fp = {f["fingerprint"]: f for f in exported["findings"]}
     needs = [{**by_fp[n["fingerprint"]], **n} for n in rows if n["label"] == "needs_person"]
     if needs:
         delivery.publish(db, messages.review(needs), f"review:{exported['input_hash']}")
@@ -128,12 +130,13 @@ def fail(db, reason: str) -> None:
 
 
 def label(db, fp: str, actor: str, verdict: str, now: datetime) -> dict:
-    rows = db.table("guard_finding").select("review").eq("fingerprint", fp).limit(1).execute().data
+    rows = db.table("guard_finding").select("target,check_name,review").eq("fingerprint", fp).limit(1).execute().data
     review = rows[0]["review"] if rows else None
     if not review:
         raise LookupError("no Claude note on this finding")
     review = {**review, "reviewed_label": verdict, "reviewed_by": actor, "reviewed_at": now.isoformat()}
     db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal).eq("fingerprint", fp).execute()
-    events.record(db, actor, "label", fingerprints=[fp], summary=f"{verdict} (Claude said {review['label']})",
+    events.record(db, actor, "label", target=rows[0].get("target"), check=rows[0].get("check_name"),
+                  fingerprints=[fp], summary=f"{verdict} (Claude said {review['label']})",
                   detail={"label": verdict, "claude_label": review["label"]})
     return review
