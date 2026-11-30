@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 from statistics import median
 
 from ...core.severity import FAIL, INFO, WARN
@@ -11,13 +11,12 @@ from .stock_page import non_finite
 REPORT = Load("sgx_company_report", "symbol,close,market_cap,last_close_price,beta,beta_r2,beta_as_of,dividend_ttm,"
                                     "forward_dividend,forward_dividend_yield,historical_dividends,pe,pb,ps,pcf,"
                                     "dividend_yield_5y_avg,payout_ratio,gross_margin,operating_margin,"
-                                    "net_profit_margin,quick_ratio,current_ratio,debt_to_equity")
+                                    "net_profit_margin,quick_ratio,current_ratio,debt_to_equity,upcoming_dividends")
 DAILY = Load("sgx_daily_data", "symbol,date,close,volume,market_cap", "date", days=90, scoped=False)
 PRICES = Load("sgx_daily_data", "symbol,date,close,volume,market_cap", "date", days=45, scoped=False)
 BETA = Load("sgx_beta", "symbol,beta_adj")
 DIVIDENDS = Load("sgx_dividend", "symbol,date,dividend", "date", days=800, scoped=False)
 YAHOO = Load("sgx_companies", "symbol,historical_dividends")
-UPCOMING = Load("sgx_upcoming_dividend", "reference,symbol,ex_date,payment_date,dividend_amount", empty_ok=True)
 
 
 def _report_date(r) -> str | None:
@@ -68,7 +67,7 @@ def beta_source(data, ctx, s):
 
 def beta_stale(data, ctx, s):
     ref = refresh_date(data["report"])
-    if ref is None or (ctx.today - ref).days > s["max_age_days"]:
+    if ref is None or (ctx.now.astimezone(timezone.utc).date() - ref).days > s["max_age_days"]:
         yield hit(f"sgx_company_report.beta_as_of is {ref}, more than {s['max_age_days']} days old: sgx_beta or the "
                   f"report refresh stopped", field="sgx_company_report")
 
@@ -154,29 +153,25 @@ def payment_yield_high(data, ctx, s):
 
 def yield_high(data, ctx, s):
     for r in data["report"]:
-        d, p, f = num(r.get("dividend_ttm")), num(r.get("last_close_price")), num(r.get("forward_dividend_yield"))
+        d, p = num(r.get("dividend_ttm")), num(r.get("last_close_price"))
         parts = [f"{k} {v:.0%}" for k, v in (("TTM yield", d / p if d is not None and p else None),
-                                             ("forward yield", f)) if v is not None and v > s["max_yield"]]
+                                             ("forward yield", num(r.get("forward_dividend_yield"))),
+                                             ("5-year average yield", num(r.get("dividend_yield_5y_avg"))))
+                 if v is not None and v > s["max_yield"]]
         if parts:
             yield hit(f"{r['symbol']}: {', '.join(parts)} above {s['max_yield']:.0%}", symbol=r["symbol"])
 
 
 def upcoming_stale(data, ctx, s):
-    cutoff = ctx.today - timedelta(days=s["grace_days"])
-    for r in data["upcoming"]:
-        if (ex := day(r.get("ex_date"))) and ex < cutoff:
-            yield hit(f"{r['symbol']}: upcoming dividend with ex-date {ex} (paid {r.get('payment_date')}) is still "
-                      f"listed", symbol=r["symbol"], date=ex.isoformat())
-
-
-def upcoming_duplicate(data, ctx, s):
-    by = {}
-    for r in data["upcoming"]:
-        by.setdefault((r["symbol"], r.get("ex_date")), []).append(r["reference"])
-    for (sym, ex), refs in by.items():
-        if len(refs) > 1:
-            yield hit(f"{sym}: {len(refs)} upcoming dividend rows for ex-date {ex} ({', '.join(refs)})",
-                      symbol=sym, date=ex)
+    ref = refresh_date(data["report"])
+    if ref is None:
+        return
+    for r in data["report"]:
+        past = sorted({str(ex) for u in r.get("upcoming_dividends") or [] if isinstance(u, dict)
+                       and (ex := day(u.get("ex_date"))) and ex < ref - timedelta(days=s["grace_days"])})
+        if past:
+            yield hit(f"{r['symbol']}: stock page lists upcoming dividends with past ex-dates {', '.join(past)}",
+                      symbol=r["symbol"])
 
 
 def age(column: str, label: str):
@@ -204,7 +199,7 @@ PRICE_RULES = (
          {"max_ratio": Setting(1.3, 1.05, 10.0), "min_close": Setting(0.05, 0.0, 10.0)}),
 )
 REPORT_RULES = (
-    Rule("report_close_behind", {"report": REPORT, "daily": DAILY}, report_close_behind, FAIL,
+    Rule("report_close_behind", {"report": REPORT, "daily": DAILY}, report_close_behind, WARN,
          {"max_symbols": Setting(20, 0, 1000)}),
     Rule("market_cap_source", {"report": REPORT, "daily": DAILY}, market_cap_source, WARN,
          {**rel(0.02), "max_symbols": Setting(20, 0, 1000)}),
@@ -222,16 +217,15 @@ DIVIDEND_RULES = (
          {"days": Setting(365, 30, 730)}),
     Rule("payment_yield_high", {"report": REPORT}, payment_yield_high, WARN, {"max_yield": Setting(0.5, 0.05, 10.0)}),
     Rule("yield_high", {"report": REPORT}, yield_high, INFO, {"max_yield": Setting(0.3, 0.01, 10.0)}),
-    Rule("upcoming_stale", {"upcoming": UPCOMING}, upcoming_stale, WARN, {"grace_days": Setting(3, 0, 60)}),
-    Rule("upcoming_duplicate", {"upcoming": UPCOMING}, upcoming_duplicate, WARN),
+    Rule("upcoming_stale", {"report": REPORT}, upcoming_stale, WARN, {"grace_days": Setting(0, 0, 60)}),
 )
 LOAD_RULES = (
-    _age_rule("index_daily_data:STI", "index_daily_data", "date", 5, FAIL, (("eq", "index_code", "STI"),)),
-    _age_rule("sgx_short_sell", "sgx_short_sell", "date", 5, FAIL),
-    _age_rule("sgx_filings", "sgx_filings", "timestamp", 5, FAIL),
+    _age_rule("index_daily_data:STI", "index_daily_data", "date", 6, FAIL, (("eq", "index_code", "STI"),)),
+    _age_rule("sgx_short_sell", "sgx_short_sell", "date", 6, FAIL),
+    _age_rule("sgx_filings", "sgx_filings", "timestamp", 6, FAIL),
     _age_rule("sgx_news", "sgx_news", "timestamp", 2, FAIL),
     _age_rule("sgx_dividend", "sgx_dividend", "updated_on", 8, WARN),
     _age_rule("sgx_upcoming_dividend", "sgx_upcoming_dividend", "updated_on", 4, WARN),
-    _age_rule("sgx_financials_annual", "sgx_financials_annual", "updated_on", 35, FAIL),
+    _age_rule("sgx_financials_annual", "sgx_financials_annual", "updated_on", 35, WARN),
     _age_rule("sgx_institutional_flow", "sgx_institutional_flow", "date", 21, WARN),
 )

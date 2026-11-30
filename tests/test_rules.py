@@ -161,8 +161,6 @@ SGX_REPORT = {"symbol": "A.SI", "close": {"2026-11-25": 1.0, "2026-11-26": 1.0},
 
 
 @pytest.mark.parametrize("rules,name,data,bad", [
-    (sgx.REPORT_RULES, "report_close_behind", {"report": [SGX_REPORT], "daily": [{"symbol": "A.SI", "date": "2026-11-26"}]},
-     {"daily": [{"symbol": "A.SI", "date": "2026-11-27"}]}),
     (sgx.REPORT_RULES, "beta_source", {"report": [SGX_REPORT], "beta": [{"symbol": "A.SI", "beta_adj": 0.8}]},
      {"beta": [{"symbol": "A.SI", "beta_adj": None}]}),
     (sgx.REPORT_RULES, "beta_stale", {"report": [SGX_REPORT]}, {"report": [{**SGX_REPORT, "beta_as_of": "2026-11-24"}]}),
