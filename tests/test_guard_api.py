@@ -44,6 +44,18 @@ def test_inbox_threads_reports_into_boxes(client, auth_header, monkeypatch):
     assert client.get("/api/guard/inbox", params={"box": "x"}, headers=auth_header).status_code == 422
 
 
+def test_findings_hide_reported_unless_asked(client, auth_header, monkeypatch):
+    db = FakeDB(rows={"guard_finding": []})
+    monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
+    get = lambda **p: client.get("/api/guard/findings", params=p, headers=auth_header)
+    get()
+    get(source="reported")
+    get(source="all")
+    assert db.ops_for("guard_finding", "neq") == ["check_name"]
+    assert db.ops_for("guard_finding", "eq") == ["check_name"]
+    assert get(source="x").status_code == 422
+
+
 def test_next_runs_respect_hours_and_weekdays():
     sunday_23_wib = datetime(2026, 11, 29, 16, 0, tzinfo=timezone.utc)
     slots = {s["at"][11:13]: s["targets"] for s in views.next_runs(sunday_23_wib, 8)}

@@ -15,6 +15,7 @@ IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 SAMPLES = 3
 
 VIEWS = ("attention", "open", "acknowledged", "snoozed", "resolved")
+FINDING_SOURCES = ("checks", "reported", "all")
 SORTS = {"newest": ("first_seen", True), "oldest": ("first_seen", False), "recent": ("last_seen", True)}
 RANK = {FAIL: 0, WARN: 1, INFO: 2}
 _UNSAFE = str.maketrans("", "", ',()*:"\\%')
@@ -31,6 +32,7 @@ class FindingFilter:
     target: tuple = ()
     check: str | None = None
     q: str = ""
+    source: str = "checks"
 
     def apply(self, q, now: datetime, view_only: bool = False):
         ts = iso_z(now)
@@ -44,6 +46,10 @@ class FindingFilter:
             q = q.in_("state", list(ACTIVE)).gt("muted_until", ts)
         else:
             q = q.eq("state", "resolved").gte("resolved_at", iso_z(now - timedelta(days=7)))
+        if self.source == "checks" and not self.check:
+            q = q.neq("check_name", REPORTED)
+        elif self.source == "reported":
+            q = q.eq("check_name", REPORTED)
         if view_only:
             return q
         if self.severity:
@@ -77,7 +83,7 @@ def groups(db, f: FindingFilter, now: datetime, by: str = "check") -> dict:
             g["severity"] = r["severity"]
     out = [{"target": t, "check_name": c, **g} for (t, c), g in acc.items()]
     out.sort(key=lambda g: (RANK[g["severity"]], -g["count"], g["target"], g["check_name"] or ""))
-    views = {v: _count(FindingFilter(v).apply(db.table("guard_finding").select("fingerprint", count="exact"),
+    views = {v: _count(FindingFilter(v, source=f.source).apply(db.table("guard_finding").select("fingerprint", count="exact"),
                                               now, view_only=True)) for v in VIEWS}
     return {"groups": out, "total": len(rows), "views": views,
             "facets": {k: dict(Counter(r[k] for r in scope).most_common())
@@ -100,8 +106,11 @@ def overview(db, now: datetime) -> dict:
     runs = fetch_all(lambda: db.table("guard_run").select("id,target,status,started_at,finished_at,findings,error")
                      .gte("started_at", iso_z(now - timedelta(days=8))), order=("id",))
     latest = {r["target"]: r for r in runs}
-    active = fetch_all(lambda: db.table("guard_finding").select("fingerprint,target,severity,state,first_seen,muted_until")
-                       .in_("state", list(ACTIVE)), order=("fingerprint",))
+    rows = fetch_all(lambda: db.table("guard_finding")
+                     .select("fingerprint,target,check_name,severity,state,first_seen,muted_until")
+                     .in_("state", list(ACTIVE)), order=("fingerprint",))
+    active = [f for f in rows if f["check_name"] != REPORTED]
+    reported = Counter(box_of(f, now) for f in rows if f["check_name"] == REPORTED)
     day = now - timedelta(days=1)
     attention = [f for f in active if f["state"] != "acknowledged" and (parse_ts(f["muted_until"]) or now) <= now]
     counts: dict = defaultdict(Counter)
@@ -125,6 +134,7 @@ def overview(db, now: datetime) -> dict:
         "status": status,
         "errored": errored,
         "kpis": kpis,
+        "reported": {b: reported.get(b, 0) for b in ("new", "in_progress", "snoozed")},
         "exceptions": {"active": len(exceptions),
                        "expiring": sum((parse_ts(e["expires"]).date() - today).days <= 14 for e in exceptions)},
         "targets": [{**schedule_view(t), "last_run": latest.get(t.name), "counts": dict(counts[t.name])}

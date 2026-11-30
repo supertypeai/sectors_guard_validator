@@ -53,6 +53,8 @@ class Scope(BaseModel):
     target: list[str] = Field([], description="Target names from list_checks, e.g. idx_trading")
     check: str | None = None
     q: str = Field("", description="Matches message text, key symbol, or an exact fingerprint")
+    source: Literal["checks", "reported", "all"] = Field(
+        "checks", description="checks = findings from checks; reported = issues people filed (also see inbox)")
 
 
 class Groups(Scope):
@@ -232,10 +234,10 @@ def _health(a: TargetName) -> dict:
 
 
 def _matching(a: UpdateMatching) -> dict:
-    page = gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, "newest", 200, 0)
+    page = gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, "newest", 200, 0, a.source)
     fps = [f["fingerprint"] for f in page["findings"]]
     while len(fps) < min(page["total"], 500):
-        more = gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, "newest", 200, len(fps))
+        more = gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, "newest", 200, len(fps), a.source)
         if not more["findings"]:
             break
         fps += [f["fingerprint"] for f in more["findings"]]
@@ -283,10 +285,11 @@ TOOLS = {t.name: t for t in (
          "exception counts and the next 24 h of scheduled runs.", NoArgs, lambda a: gr.overview()),
     Tool("list_finding_groups", "Finding counts per target/check (or per target) for a view and filters, plus per-view "
          "totals and filter facets.", Groups,
-         lambda a: gr.finding_groups(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, a.by)),
+         lambda a: gr.finding_groups(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, a.by, a.source)),
     Tool("list_findings", "Findings with message, key, period, state, timestamps and Claude's latest note. Search a "
          "ticker across every check with q='BBCA'. Paginate with limit/offset.", Findings,
-         lambda a: gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, a.sort, a.limit, a.offset)),
+         lambda a: gr.findings(a.view, _csv(a.severity), _csv(a.target), a.check, a.q, a.sort, a.limit, a.offset,
+                               a.source)),
     Tool("get_finding", "One finding with Claude's notes, the runs it was seen in, its full event history "
          "(actions, comments, reports) and other active findings for the same symbol.", Fingerprint,
          lambda a: gr.finding(a.fingerprint)),

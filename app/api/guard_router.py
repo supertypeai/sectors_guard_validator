@@ -105,16 +105,21 @@ def overview():
     return views.overview(get_supabase_client(), _now())
 
 
-def _filter(view: str, severity: str | None, target: str | None, check: str | None, q: str) -> views.FindingFilter:
+Source = Literal["checks", "reported", "all"]
+
+
+def _filter(view: str, severity: str | None, target: str | None, check: str | None, q: str,
+            source: str) -> views.FindingFilter:
     if view not in views.VIEWS:
         raise HTTPException(422, f"view must be one of {list(views.VIEWS)}")
-    return views.FindingFilter(view, _csv(severity), _csv(target), check or None, q)
+    return views.FindingFilter(view, _csv(severity), _csv(target), check or None, q, source)
 
 
 @guard_router.get("/findings")
 def findings(view: str = "attention", severity: str | None = None, target: str | None = None,
-             check: str | None = None, q: str = "", sort: str = "newest", limit: int = 50, offset: int = 0):
-    f = _filter(view, severity, target, check, q)
+             check: str | None = None, q: str = "", sort: str = "newest", limit: int = 50, offset: int = 0,
+             source: Source = "checks"):
+    f = _filter(view, severity, target, check, q, source)
     col, desc = views.SORTS.get(sort, views.SORTS["newest"])
     offset, limit = _page(limit, offset)
     db = get_supabase_client()
@@ -131,8 +136,9 @@ def findings(view: str = "attention", severity: str | None = None, target: str |
 
 @guard_router.get("/findings/groups")
 def finding_groups(view: str = "attention", severity: str | None = None, target: str | None = None,
-                   check: str | None = None, q: str = "", by: Literal["check", "target"] = "check"):
-    return views.groups(get_supabase_client(), _filter(view, severity, target, check, q), _now(), by)
+                   check: str | None = None, q: str = "", by: Literal["check", "target"] = "check",
+                   source: Source = "checks"):
+    return views.groups(get_supabase_client(), _filter(view, severity, target, check, q, source), _now(), by)
 
 
 @guard_router.get("/findings/{fp}")
