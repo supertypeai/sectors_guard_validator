@@ -140,7 +140,7 @@ def official_missing(data, ctx, s):
         if missing:
             last = max(have, default=None)
             yield hit(f"{r['symbol']}: Yahoo has dividends on {', '.join(map(str, missing))} that sgx_dividend lacks "
-                      f"(latest official {last})", symbol=r["symbol"])
+                      f"(latest official {last or 'none in 2 years'})", symbol=r["symbol"])
 
 
 def payment_yield_high(data, ctx, s):
