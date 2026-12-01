@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, Response
+import asyncio
 import os
 from pathlib import Path
 import time
@@ -118,6 +119,22 @@ async def _fetch_and_save(csv_url: str, file_path: str, meta_path: str, timeout:
     return meta
 
 
+def _rows(path: str) -> list:
+    return list(csv.DictReader(Path(path).read_text(encoding="utf-8").replace('\r', '').split('\n')))
+
+
+def sheet_rows(name: str) -> list:
+    """Cached sheet rows, refetched once a day when its URL is set. Call from a thread, not the event loop."""
+    cfg = SHEET_REGISTRY[name]
+    csv_url = (os.getenv(cfg["env_var"]) or "").strip()
+    if csv_url and not _sheet_modified_today(cfg["file"]):
+        try:
+            asyncio.run(_fetch_and_save(csv_url, cfg["file"], cfg["meta"]))
+        except Exception as e:
+            print(f"[sheet] {name} refresh failed, using cache: {getattr(e, 'detail', e)}")
+    return _rows(cfg["file"]) if os.path.exists(cfg["file"]) else []
+
+
 async def ensure_sheet_cache_on_start() -> None:
     """Optionally prefetch known sheets on application startup when cache is missing.
     Skips a sheet if its cache already exists for today.
@@ -126,7 +143,6 @@ async def ensure_sheet_cache_on_start() -> None:
         prefetch_flag = (os.getenv("PREFETCH_SHEET_ON_START", "").strip().lower() in {"1", "true"})
         if not prefetch_flag:
             return
-        import asyncio
 
         async def _maybe_fetch(name: str, cfg: Dict[str, str]) -> None:
             try:
@@ -199,9 +215,7 @@ async def get_sheet(format: Optional[str] = None, sheet: Optional[str] = None):
 
     if format and format.lower() == "json":
         try:
-            text = Path(cfg["file"]).read_text(encoding="utf-8")
-            reader = csv.DictReader(text.replace('\r', '').split('\n'))
-            rows = [r for r in reader]
+            rows = _rows(cfg["file"])
             return JSONResponse({"ok": True, "sheet": sheet_name, "rows": len(rows), "data": rows})
         except Exception as e:
             return JSONResponse({"ok": False, "error": str(e)}, status_code=500)

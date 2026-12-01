@@ -53,8 +53,9 @@ def routed(monkeypatch):
     monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
     target = {"recipients": ["team@x.io"], "backup": False, "routing": "tables"}
     out = {"rows": [], "cfgs": cfgs(email={"target": target}),
-           "history": (Counter(), {})}
+           "history": (Counter(), {}), "own": {}}
     monkeypatch.setattr(delivery, "load", lambda db, fresh=False: out["cfgs"])
+    monkeypatch.setattr(delivery, "own_recipients", lambda db, fresh=False: out["own"])
     monkeypatch.setattr(delivery, "table_recipients", lambda db, fresh=False: OWNERS)
     monkeypatch.setattr(delivery, "alert_history", lambda db, fps, now, shared=(): out["history"])
     monkeypatch.setattr(delivery, "_enqueue", lambda db, rows: out["rows"].extend(rows))
@@ -140,7 +141,30 @@ def test_shared_mode_sends_every_guard_email_only_to_the_shared_list(routed):
     delivery.publish(None, messages.review(notes), "review:h", NOW, notes, messages.review)
     assert [(r["event"], r["message"]["data"]["to"]) for r in routed["rows"]] == \
         [("alert", ["team@x.io"]), ("review", ["team@x.io"])]
-    assert delivery.digest_audience(None, routed["cfgs"]["email"]) == [((), ["team@x.io"])]
+    assert delivery.digest_audience(None, routed["cfgs"]["email"]) == [(((), (), ()), ["team@x.io"])]
+
+
+GHA = tf("g", "github_actions", "github_actions")
+
+
+@pytest.mark.parametrize("routing", ["shared", "tables"])
+@pytest.mark.parametrize("own", [{}, {"github_actions": ["ops@x.io"]}])
+def test_github_actions_findings_go_to_their_own_list_only_when_set(routed, routing, own):
+    routed["cfgs"]["email"]["target"]["routing"] = routing
+    routed["own"] = own
+    delivery.enqueue_alerts(None, [("github_actions", [GHA], None), ("pipeline_health", [CRON], None)], NOW)
+    gha_to = ("ops@x.io",) if own else ("team@x.io",)
+    assert {to: fps for to, (fps, _) in sent(routed["rows"]).items()} == \
+        ({gha_to: ["g"], ("team@x.io",): ["c"]} if own else {("team@x.io",): ["c", "g"]})
+    audience = dict((tuple(p), s) for s, p in delivery.digest_audience(None, routed["cfgs"]["email"]))
+    assert audience[("team@x.io",)] == ((), (), ("github_actions",) if own else ())
+    if own:
+        assert audience[("ops@x.io",)] == ((), ("github_actions",), ())
+        report = {"new_or_regressed_fail": [GHA, CRON], "new_or_regressed_warn": [], "errored_targets": [],
+                  "snoozes_expired": [], "snoozes_expiring": [], "setting_changes": [],
+                  "open_by_target": {"github_actions": 1, "pipeline_health": 1}, "layer2": {"ok": False}}
+        assert delivery.scoped(report, audience[("team@x.io",)])["new_or_regressed_fail"] == [CRON]
+        assert delivery.scoped(report, audience[("ops@x.io",)])["new_or_regressed_fail"] == [GHA]
 
 
 def test_saving_recipients_keeps_the_routing_mode():
