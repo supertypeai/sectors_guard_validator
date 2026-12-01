@@ -19,8 +19,9 @@ def test_failed_run_is_reported_with_its_link_and_a_later_success_recovers():
     failed = assess(FLOW, [_run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE)
     assert "failure" in failed and "actions/runs/2026-12-01T01:02:00Z" in failed
     assert assess(FLOW, [_run("2026-12-01T01:30:00Z"), _run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE) is None
-    assert "failure" in assess(FLOW, [_run("2026-12-01T09:00:00Z", None),
-                                      _run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE)
+    for later in (None, "cancelled", "skipped"):
+        assert "failure" in assess(FLOW, [_run("2026-12-01T09:00:00Z", later),
+                                          _run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE)
 
 
 def test_missed_schedule_respects_grace_and_new_workflows():

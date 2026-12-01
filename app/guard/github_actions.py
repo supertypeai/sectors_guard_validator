@@ -129,7 +129,7 @@ def assess(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) ->
     if w["state"] != "active":
         return f"{label}: workflow is {w['state']}"
     problems = []
-    done = next((r for r in runs if r["status"] == "completed"), None)
+    done = next((r for r in runs if r["conclusion"] == "success" or r["conclusion"] in FAILED), None)
     if done and done["conclusion"] in FAILED:
         problems.append(f"last run {done['conclusion']} at {done['created_at']}: {done['html_url']}")
     due = max((croniter(c, now - grace).get_prev(datetime) for c in w["crons"]), default=None)
@@ -143,7 +143,7 @@ def assess(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) ->
 
 class GitHubActions(Check):
     name = "github_actions"
-    SETTINGS = {"grace_minutes": Setting(720, 0, 2880), "lookback_runs": Setting(10, 1, 100)}
+    SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100)}
 
     def run(self, ctx, db, s):
         tok = token()
