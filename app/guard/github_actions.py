@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
@@ -18,6 +19,9 @@ logger = logging.getLogger(__name__)
 API = "https://api.github.com"
 CACHE = DATA_DIR / "github_workflows.json"
 REFRESH = timedelta(hours=24)
+STATUS = DATA_DIR / "github_actions_status.json"
+STALE = timedelta(minutes=90)
+REFRESHING = threading.Lock()
 WORKERS = 8
 FAILED = {"failure", "timed_out", "startup_failure"}
 CRON_LINE = re.compile(r"^[ \t]*-?[ \t]*cron:[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", re.MULTILINE)
@@ -122,23 +126,73 @@ def monitored(flows: list[dict], sheet: list[dict]) -> list[dict]:
     return list(out.values())
 
 
-def assess(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) -> str | None:
-    label = f"{w['owner']}/{w['repo']} {w['file']} [{w['origin']}]"
+def settled(runs: list[dict]) -> dict | None:
+    return next((r for r in runs if r["conclusion"] == "success" or r["conclusion"] in FAILED), None)
+
+
+def problems(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) -> list[list[str]]:
     if w["state"] is None or runs is None:
-        return f"{label}: workflow not found or repo not readable"
+        return [["not_found", "workflow not found or repo not readable"]]
     if w["state"] != "active":
-        return f"{label}: workflow is {w['state']}"
-    problems = []
-    done = next((r for r in runs if r["conclusion"] == "success" or r["conclusion"] in FAILED), None)
+        return [["disabled", f"workflow is {w['state']}"]]
+    out = []
+    done = settled(runs)
     if done and done["conclusion"] in FAILED:
-        problems.append(f"last run {done['conclusion']} at {done['created_at']}: {done['html_url']}")
+        out.append(["failed", f"last run {done['conclusion']} at {done['created_at']}: {done['html_url']}"])
     due = max((croniter(c, now - grace).get_prev(datetime) for c in w["crons"]), default=None)
     created = parse_ts(w.get("created_at"))
     last = parse_ts(runs[0]["created_at"]) if runs else None
     if due and (created is None or created < due) and (last is None or last < due):
-        problems.append(f"no run since scheduled {iso_z(due)} ({' | '.join(w['crons'])}); "
-                        f"last run {iso_z(last) if last else 'none recent'}")
-    return f"{label}: {'; '.join(problems)}" if problems else None
+        out.append(["missed", f"no run since scheduled {iso_z(due)} ({' | '.join(w['crons'])}); "
+                              f"last run {iso_z(last) if last else 'none recent'}"])
+    return out
+
+
+def key(w: dict) -> str:
+    return f"{w['owner']}/{w['repo']}/{w['file']}"
+
+
+def message(w: dict, found: list) -> str:
+    return f"{w['owner']}/{w['repo']} {w['file']} [{w['origin']}]: {'; '.join(text for _, text in found)}"
+
+
+def assess(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) -> str | None:
+    found = problems(w, runs, now, grace)
+    return message(w, found) if found else None
+
+
+def _brief(run: dict | None) -> dict | None:
+    return run and {k: run[k] for k in ("status", "conclusion", "created_at", "html_url", "event")}
+
+
+def refresh(now: datetime, s: dict) -> dict:
+    with REFRESHING, GitHub(token()) as gh:
+        flows = monitored(discovered(gh, now), sheet_rows("workflows"))
+        with ThreadPoolExecutor(WORKERS) as pool:
+            runs = list(pool.map(lambda w: gh.runs(w, s["lookback_runs"]) if w["state"] == "active" else [], flows))
+        logger.info("github_actions: %s workflows, %s API calls", len(flows), gh.calls)
+        grace = timedelta(minutes=s["grace_minutes"])
+        snap = {"at": iso_z(now), "workflows": [
+            {**{k: w.get(k) for k in ("owner", "repo", "file", "origin", "state", "crons")},
+             "last_run": _brief(r[0] if r else None), "result": _brief(settled(r or [])),
+             "problems": problems(w, r, now, grace)} for w, r in zip(flows, runs)]}
+        STATUS.write_text(json.dumps(snap), encoding="utf-8")
+    return snap
+
+
+def snapshot(now: datetime, s: dict) -> dict | None:
+    try:
+        snap = json.loads(STATUS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        snap = None
+    fresh = snap and now - parse_ts(snap["at"]) < STALE
+    if fresh or not token() or REFRESHING.locked():
+        return snap
+    try:
+        return refresh(now, s)
+    except Exception:
+        logger.warning("github_actions refresh failed", exc_info=True)
+        return snap
 
 
 class GitHubActions(Check):
@@ -146,15 +200,7 @@ class GitHubActions(Check):
     SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100)}
 
     def run(self, ctx, db, s):
-        tok = token()
-        if not tok:
+        if not token():
             return 1, [{"id": "config", "message": "GitHub Actions are not checked: set GUARD_GITHUB_TOKEN"}]
-        with GitHub(tok) as gh:
-            flows = monitored(discovered(gh, ctx.now), sheet_rows("workflows"))
-            with ThreadPoolExecutor(WORKERS) as pool:
-                runs = list(pool.map(lambda w: gh.runs(w, s["lookback_runs"]) if w["state"] == "active" else [],
-                                     flows))
-            logger.info("github_actions: %s workflows, %s API calls", len(flows), gh.calls)
-        grace = timedelta(minutes=s["grace_minutes"])
-        return len(flows), [{"id": f"{w['owner']}/{w['repo']}/{w['file']}", "message": m}
-                            for w, r in zip(flows, runs) if (m := assess(w, r, ctx.now, grace))]
+        flows = refresh(ctx.now, s)["workflows"]
+        return len(flows), [{"id": key(w), "message": message(w, w["problems"])} for w in flows if w["problems"]]

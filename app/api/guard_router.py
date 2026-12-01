@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
 from ..guard import actions, delivery, events, expected, layer2, views
+from ..guard import github_actions as gha
 from ..guard.core import WIB, parse_ts
 from ..guard.lifecycle import ACTIVE
 from ..guard.registry import LEGACY_SETTINGS, TARGETS, specs
@@ -232,6 +233,17 @@ def inbox(box: str = "new", mine: str | None = None, q: str = "", limit: int = 5
 @guard_router.get("/targets/{target}/health")
 def target_health(target: str):
     return _guarded(views.target_health, get_supabase_client(), target, _now())
+
+
+@guard_router.get("/github-actions")
+def github_actions():
+    db, name = get_supabase_client(), gha.GitHubActions.name
+    snap = gha.snapshot(_now(), SettingsStore.load(db).get(name, name)) or {}
+    rows = (db.table("guard_finding").select("fingerprint,key,state,severity,first_seen,muted_until")
+            .eq("target", name).in_("state", list(ACTIVE)).execute().data or [])
+    open_ = {(r.get("key") or {}).get("id"): r for r in rows}
+    return {"configured": bool(gha.token()), "org": gha.org(), "checked_at": snap.get("at"),
+            "workflows": [{**w, "finding": open_.get(gha.key(w))} for w in snap.get("workflows", [])]}
 
 
 class Review(BaseModel):
