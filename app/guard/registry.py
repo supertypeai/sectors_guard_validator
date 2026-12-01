@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
+from .github_actions import GitHubActions
 from .rules import completeness, filings, financials, market, sgx, stock_page, text
 
 OWNER = "data-pipeline"
@@ -35,6 +36,8 @@ TARGETS = {t.name: t for t in (
            upstream=("derived_freshness",)),
     Target("pipeline_health", 1, OWNER, (8,), (CronHealth(),),
            "Every active pg_cron job ran on schedule and did not fail"),
+    Target("github_actions", 2, OWNER, tuple(range(24)), (GitHubActions(),),
+           "Every GitHub Actions workflow in the org runs on schedule and its latest run passed"),
     Target("financials_annual", 3, OWNER, (6,), financials.ANNUAL_RULES,
            "Annual financials obey identities, signs and scale"),
     Target("financials_quarterly", 3, OWNER, (6,), financials.QUARTERLY_RULES,
