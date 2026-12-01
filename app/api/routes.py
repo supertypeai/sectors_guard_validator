@@ -847,8 +847,8 @@ async def get_table_validation_config(table_name: str, _: None = Depends(verify_
         # First try to read saved config from validation_configs table
         try:
             resp = supabase.table("validation_configs").select("*").eq("table_name", table_name).limit(1).execute()
-            if resp.data and len(resp.data) > 0:
-                cfg = resp.data[0]
+            cfg = (resp.data or [{}])[0]
+            if cfg.get("config_data") or cfg.get("validation_types"):
                 # Normalize shape for frontend: include config_data as validation_rules for consistency
                 validation_rules = cfg.get("config_data") or cfg.get("validation_rules") or {}
                 return {
