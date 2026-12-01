@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.fingerprint import to_finding
 from app.guard.core import RunContext
-from app.guard.github_actions import GitHubActions, assess, crons, ingestion, monitored
+from app.guard.github_actions import GitHubActions, assess, crons, ingestion, monitored, next_run
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 GRACE = timedelta(hours=2)
@@ -54,6 +54,12 @@ def test_ingestion_is_sheet_rows_or_scheduled_data_repos():
     assert not ingestion({**found, "repo": "sectors_newsletter_automation"}, exclude)
     assert not ingestion({**found, "file": "other.yml"}, exclude)
     assert not ingestion({**found, "crons": []}, exclude)
+
+
+def test_next_run_is_the_earliest_upcoming_cron_time():
+    assert next_run({**FLOW, "crons": ["0 1 * * *", "30 13 * * *"]}, NOW) == "2026-12-01T13:30:00Z"
+    assert next_run({**FLOW, "state": "disabled_manually"}, NOW) is None
+    assert next_run({**FLOW, "crons": []}, NOW) is None
 
 
 def test_cron_lines_are_parsed_and_comments_skipped():

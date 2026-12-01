@@ -237,14 +237,15 @@ def target_health(target: str):
 
 @guard_router.get("/github-actions")
 def github_actions():
-    db, name = get_supabase_client(), gha.GitHubActions.name
+    db, name, now = get_supabase_client(), gha.GitHubActions.name, _now()
     s = SettingsStore.load(db).get(name, name)
-    snap = gha.snapshot(_now(), s) or {}
+    snap = gha.snapshot(now, s) or {}
     rows = (db.table("guard_finding").select("fingerprint,key,state,severity,first_seen,muted_until")
             .eq("target", name).in_("state", list(ACTIVE)).execute().data or [])
     open_ = {(r.get("key") or {}).get("id"): r for r in rows}
     return {"configured": bool(gha.token()), "org": gha.org(), "checked_at": snap.get("at"),
-            "workflows": [{**w, "finding": open_.get(gha.key(w))} for w in snap.get("workflows", [])
+            "workflows": [{**w, "finding": open_.get(gha.key(w)), "next_run": gha.next_run(w, now)}
+                          for w in snap.get("workflows", [])
                           if gha.ingestion(w, s["exclude"])]}
 
 
