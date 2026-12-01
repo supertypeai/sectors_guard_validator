@@ -1,3 +1,4 @@
+import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -50,7 +51,8 @@ OWNERS = {"idx_daily_data": ["ana@x.io", "bo@x.io"], "idx_filings": ["bo@x.io"],
 @pytest.fixture
 def routed(monkeypatch):
     monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
-    out = {"rows": [], "cfgs": cfgs(email={"target": {"recipients": ["team@x.io"], "backup": False}}),
+    target = {"recipients": ["team@x.io"], "backup": False, "routing": "tables"}
+    out = {"rows": [], "cfgs": cfgs(email={"target": target}),
            "history": (Counter(), {})}
     monkeypatch.setattr(delivery, "load", lambda db, fresh=False: out["cfgs"])
     monkeypatch.setattr(delivery, "table_recipients", lambda db, fresh=False: OWNERS)
@@ -129,6 +131,32 @@ def test_digest_full_for_shared_list_and_scoped_for_owners(routed):
     assert by[("team@x.io",)]["fingerprints"] == ["p", "q", "c"]
     assert by[("ana@x.io",)]["fingerprints"] == ["p"] and "Errored" not in " ".join(by[("ana@x.io",)]["lines"])
     assert by[("bo@x.io",)]["fingerprints"] == ["p", "q"] and "Errored: filings" in by[("bo@x.io",)]["lines"]
+
+
+def test_shared_mode_sends_every_guard_email_only_to_the_shared_list(routed):
+    routed["cfgs"]["email"]["target"] = {"recipients": ["team@x.io"], "backup": False}
+    delivery.enqueue_alerts(None, [("tier1_prices", [PRICES], "o"), ("filings", [FILINGS], "o")], NOW)
+    notes = [{**PRICES, "explanation": "x"}]
+    delivery.publish(None, messages.review(notes), "review:h", NOW, notes, messages.review)
+    assert [(r["event"], r["message"]["data"]["to"]) for r in routed["rows"]] == \
+        [("alert", ["team@x.io"]), ("review", ["team@x.io"])]
+    assert delivery.digest_audience(None, routed["cfgs"]["email"]) == [((), ["team@x.io"])]
+
+
+def test_saving_recipients_keeps_the_routing_mode():
+    assert "routing" not in delivery.clean_target("email", {"recipients": ["a@x.io"]})
+    assert delivery.clean_target("email", {"routing": "tables"})["routing"] == "tables"
+    with pytest.raises(ValueError):
+        delivery.clean_target("email", {"routing": "everyone"})
+
+
+def test_legacy_emails_use_table_owners_whatever_the_guard_routing(monkeypatch):
+    from app.notifications.validation_email_service import ValidationEmailService
+    from tests.fakes import FakeDB
+    monkeypatch.setattr(delivery, "load", lambda db, fresh=False: cfgs(email={"target": {"recipients": ["team@x.io"]}}))
+    service = object.__new__(ValidationEmailService)
+    service.supabase = FakeDB(rows={"validation_configs": {"email_recipients": ["ana@x.io"]}})
+    assert asyncio.run(service._get_email_recipients("idx_daily_data")) == ["ana@x.io"]
 
 
 def test_email_sends_to_the_addressed_people_not_the_shared_list():

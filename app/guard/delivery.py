@@ -24,6 +24,7 @@ DAILY_CAP, MAX_ATTEMPTS, BATCH, CACHE_SECONDS = 3, 3, 50, 60
 QUIET_DAYS, REGRESSED_QUIET_HOURS, CLAIM_MINUTES, FP_CHUNK = 7, 24, 15, 200
 SENT = ("pending", "sending", "sent")
 EMAIL_RE = re.compile(r"^[^\s@,]+@[^\s@,]+\.[^\s@,]+$")
+ROUTING = ("shared", "tables")
 FIELDS = ("enabled", "events", "min_severity", "mode", "digest_hour", "target")
 EVENTS = {
     ALERT: ("New findings and regressions", "Right after a run finds new or regressed findings at or above the threshold"),
@@ -34,7 +35,8 @@ EVENTS = {
     LEGACY: ("Legacy validator alerts", "Per-table emails from the legacy validators"),
 }
 DEFAULTS = {
-    "email": {"enabled": True, "events": [ALERT, DIGEST, REVIEW, SYSTEM, LEGACY], "target": {"backup": False}},
+    "email": {"enabled": True, "events": [ALERT, DIGEST, REVIEW, SYSTEM, LEGACY],
+              "target": {"backup": False, "routing": "shared"}},
     "viably": {"enabled": False, "events": [ALERT, DIGEST, REPORTED, REVIEW, SYSTEM], "target": {}},
     "webhook": {"enabled": True, "events": [ALERT, DIGEST, SYSTEM], "target": {}},
 }
@@ -119,8 +121,12 @@ def finding_tables(f: dict) -> tuple:
     return tables_for(f.get("target") or "", f.get("check_name"))
 
 
+def owners(db, cfg: dict) -> dict[str, list[str]]:
+    return table_recipients(db) if (cfg.get("target") or {}).get("routing") == "tables" else {}
+
+
 def people_for(db, cfg: dict, tables) -> list[str]:
-    owned = table_recipients(db)
+    owned = owners(db, cfg)
     return sorted({p for t in tables for p in owned.get(t, [])}) or DESTINATIONS["email"].recipients(cfg)
 
 
@@ -271,7 +277,7 @@ def enqueue_digests(db, now: datetime, build, force: bool = False) -> list[str]:
 def digest_audience(db, cfg: dict) -> list[tuple[tuple, list[str]]]:
     shared = set(DESTINATIONS["email"].recipients(cfg))
     mine: dict = defaultdict(set)
-    for table, people in table_recipients(db).items():
+    for table, people in owners(db, cfg).items():
         for p in people:
             mine[p].add(table)
     plans = {p: () for p in shared} | {p: tuple(sorted(ts)) for p, ts in mine.items() if p not in shared}
@@ -420,7 +426,10 @@ def clean_target(name: str, t: dict) -> dict:
         emails = list(dict.fromkeys(str(e).strip().lower() for e in t.get("recipients") or [] if str(e).strip()))
         if bad := [e for e in emails if not EMAIL_RE.match(e)]:
             raise ValueError(f"invalid email: {', '.join(bad)}")
-        return {"recipients": emails, "backup": bool(t.get("backup"))}
+        if t.get("routing", "shared") not in ROUTING:
+            raise ValueError(f"invalid routing: {t['routing']}")
+        out = {"recipients": emails, "backup": bool(t.get("backup"))}
+        return out | {"routing": t["routing"]} if "routing" in t else out
     if name == "viably":
         channel = str(t.get("channel") or "").strip()
         return {"channel": channel or None, "channel_name": str(t.get("channel_name") or "").strip() or None}
@@ -438,6 +447,8 @@ def _fmt(v) -> str:
 def save(db, name: str, body: dict, actor: str) -> dict:
     changes = clean(name, body)
     old = load(db, fresh=True)[name]
+    if "target" in changes:
+        changes["target"] = {**(old["target"] or {}), **changes["target"]}
     new = {**{k: old[k] for k in FIELDS}, **changes}
     diff = {k: (old[k], new[k]) for k in FIELDS if old[k] != new[k]}
     if not diff:
