@@ -23,7 +23,9 @@ STATUS = DATA_DIR / "github_actions_status.json"
 STALE = timedelta(minutes=90)
 REFRESHING = threading.Lock()
 NOT_INGESTION = ("sectors_newsletter_automation, sectors_social_media, amt_deployment, sectors_ai_search_test, "
-                 "sectors_guard_validator, LativOS_pipeline, sectors_chrome_extension, "
+                 "sectors_guard_validator/guard-layer2.yml, sectors_guard_validator/fetch-cron-sheet.yml, "
+                 "sectors_guard_validator/check-api.yml, LativOS_pipeline, sectors_chrome_extension, "
+                 "run_sectors_watchlist_notification, buyback_notify, "
                  "sectors_workflow_backend/cleanup-wa-images.yaml")
 WORKERS = 8
 FAILED = {"failure", "timed_out", "startup_failure"}
@@ -131,9 +133,9 @@ def monitored(flows: list[dict], sheet: list[dict]) -> list[dict]:
 
 def ingestion(w: dict, exclude: str) -> bool:
     skip = {x.strip() for x in exclude.split(",") if x.strip()}
-    if w["origin"] != "discovered":
-        return True
-    return bool(w.get("crons")) and w["repo"] not in skip and f"{w['repo']}/{w['file']}" not in skip
+    if w["repo"] in skip or f"{w['repo']}/{w['file']}" in skip:
+        return False
+    return w["origin"] != "discovered" or bool(w.get("crons"))
 
 
 def settled(runs: list[dict]) -> dict | None:

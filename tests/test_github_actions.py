@@ -48,6 +48,8 @@ def test_ingestion_is_sheet_rows_or_scheduled_data_repos():
     exclude = "sectors_newsletter_automation, r/other.yml"
     assert ingestion({**FLOW, "crons": []}, exclude)
     assert ingestion({**FLOW, "origin": "sheet", "crons": [], "state": None}, exclude)
+    assert not ingestion({**FLOW, "file": "other.yml"}, exclude)
+    assert not ingestion({**FLOW, "repo": "sectors_newsletter_automation"}, exclude)
     assert ingestion(found, exclude)
     assert not ingestion({**found, "repo": "sectors_newsletter_automation"}, exclude)
     assert not ingestion({**found, "file": "other.yml"}, exclude)
