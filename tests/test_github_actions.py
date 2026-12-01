@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.core.fingerprint import to_finding
 from app.guard.core import RunContext
-from app.guard.github_actions import GitHubActions, assess, crons, monitored
+from app.guard.github_actions import GitHubActions, assess, crons, ingestion, monitored
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 GRACE = timedelta(hours=2)
@@ -41,6 +41,17 @@ def test_one_finding_per_workflow_and_sheet_rows_missing_from_the_org():
     failed = {"id": "o/r/daily.yml", "message": assess(FLOW, [_run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE)}
     missed = {"id": "o/r/daily.yml", "message": assess(FLOW, [_run("2026-11-30T01:01:00Z")], NOW, GRACE)}
     assert to_finding("github_actions", failed)["fingerprint"] == to_finding("github_actions", missed)["fingerprint"]
+
+
+def test_ingestion_is_sheet_rows_or_scheduled_data_repos():
+    found = {**FLOW, "origin": "discovered"}
+    exclude = "sectors_newsletter_automation, r/other.yml"
+    assert ingestion({**FLOW, "crons": []}, exclude)
+    assert ingestion({**FLOW, "origin": "sheet", "crons": [], "state": None}, exclude)
+    assert ingestion(found, exclude)
+    assert not ingestion({**found, "repo": "sectors_newsletter_automation"}, exclude)
+    assert not ingestion({**found, "file": "other.yml"}, exclude)
+    assert not ingestion({**found, "crons": []}, exclude)
 
 
 def test_cron_lines_are_parsed_and_comments_skipped():

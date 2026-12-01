@@ -22,6 +22,9 @@ REFRESH = timedelta(hours=24)
 STATUS = DATA_DIR / "github_actions_status.json"
 STALE = timedelta(minutes=90)
 REFRESHING = threading.Lock()
+NOT_INGESTION = ("sectors_newsletter_automation, sectors_social_media, amt_deployment, sectors_ai_search_test, "
+                 "sectors_guard_validator, LativOS_pipeline, sectors_chrome_extension, "
+                 "sectors_workflow_backend/cleanup-wa-images.yaml")
 WORKERS = 8
 FAILED = {"failure", "timed_out", "startup_failure"}
 CRON_LINE = re.compile(r"^[ \t]*-?[ \t]*cron:[ \t]*['\"]?([^'\"#\n]+?)['\"]?[ \t]*(?:#.*)?$", re.MULTILINE)
@@ -126,6 +129,13 @@ def monitored(flows: list[dict], sheet: list[dict]) -> list[dict]:
     return list(out.values())
 
 
+def ingestion(w: dict, exclude: str) -> bool:
+    skip = {x.strip() for x in exclude.split(",") if x.strip()}
+    if w["origin"] != "discovered":
+        return True
+    return bool(w.get("crons")) and w["repo"] not in skip and f"{w['repo']}/{w['file']}" not in skip
+
+
 def settled(runs: list[dict]) -> dict | None:
     return next((r for r in runs if r["conclusion"] == "success" or r["conclusion"] in FAILED), None)
 
@@ -197,10 +207,12 @@ def snapshot(now: datetime, s: dict) -> dict | None:
 
 class GitHubActions(Check):
     name = "github_actions"
-    SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100)}
+    SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100),
+                "exclude": Setting(NOT_INGESTION)}
 
     def run(self, ctx, db, s):
         if not token():
             return 1, [{"id": "config", "message": "GitHub Actions are not checked: set GUARD_GITHUB_TOKEN"}]
         flows = refresh(ctx.now, s)["workflows"]
-        return len(flows), [{"id": key(w), "message": message(w, w["problems"])} for w in flows if w["problems"]]
+        return len(flows), [{"id": key(w), "message": message(w, w["problems"])} for w in flows
+                            if w["problems"] and ingestion(w, s["exclude"])]
