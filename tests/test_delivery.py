@@ -100,7 +100,8 @@ def test_digest_full_for_shared_list_and_scoped_for_owners(routed):
     report = {"new_or_regressed_fail": [PRICES, FILINGS, CRON], "new_or_regressed_warn": [], "errored_targets": ["filings"],
               "snoozes_expired": [], "snoozes_expiring": [], "setting_changes": [],
               "open_by_target": {"filings": 1, "tier1_prices": 2}, "held_alerts": 0, "older_than_14d": 0,
-              "layer2": {"ok": False, "error": "x"}, "agreement": {"reviewed": 0}, "expected_expiring": [], "targets_ran": 3, "targets_known": 3}
+              "layer2": {"ok": False, "error": "x"}, "agreement": {"reviewed": 0},
+              "expected_expiring": [], "targets_ran": 3, "targets_known": 3}
     routed["cfgs"]["email"]["digest_hour"] = NOW.astimezone(delivery.WIB).hour
     delivery.enqueue_digests(None, NOW, lambda db, now: report)
     by = {tuple(r["message"]["data"]["to"]): r["message"] for r in routed["rows"]}

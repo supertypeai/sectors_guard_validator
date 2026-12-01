@@ -13,7 +13,11 @@ SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
 # Initialize Supabase client
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+if os.getenv("LOCAL_GUARD_DB_URL"):
+    from .local_split import SplitClient
+    supabase = SplitClient(SUPABASE_URL, SUPABASE_KEY, os.environ["LOCAL_GUARD_DB_URL"], os.environ["LOCAL_GUARD_DB_KEY"])
+else:
+    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 def init_database():
     """Initialize database connection"""
