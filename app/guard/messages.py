@@ -55,22 +55,26 @@ def _more(lines: list, total: int) -> list:
     return lines + ([f"... and {total - SHOW} more"] if total > SHOW else [])
 
 
-def alert(target: str, findings: list[dict], owner: str | None = None) -> Message:
+def alert(target: str | None, findings: list[dict], owner: str | None = None) -> Message:
+    targets = list(dict.fromkeys(f.get("target") or target for f in findings))
+    one = targets[0] if len(targets) == 1 else None
     sev = _top(f["severity"] for f in findings)
     regressed = sum(f.get("state") == "regressed" for f in findings)
-    title = (f"[Sectors Guard] {len(findings)} new {sev} finding(s) in {target}"
+    title = (f"[Sectors Guard] {len(findings)} new {sev} finding(s) in {one or f'{len(targets)} targets'}"
              + (f", {regressed} regressed" if regressed else "") + (f" (owner: {owner})" if owner else ""))
-    lines = [f"- {f['severity']} {f['check_name']}{' (regressed)' if f.get('state') == 'regressed' else ''}: "
-             f"{_clip(f['message'])}" for f in findings[:SHOW]]
-    return Message(ALERT, title, _more(lines, len(findings)), sev, url(f"/findings?view=open&target={quote(target)}"),
+    lines = [f"- {f['severity']} {'' if one else (f.get('target') or target) + ' / '}{f['check_name']}"
+             f"{' (regressed)' if f.get('state') == 'regressed' else ''}: {_clip(f['message'])}" for f in findings[:SHOW]]
+    return Message(ALERT, title, _more(lines, len(findings)), sev,
+                   url("/findings?view=open" + (f"&target={quote(one)}" if one else "")),
                    [f["fingerprint"] for f in findings],
-                   {"target": target, "owner": owner, "count": len(findings), "regressed": regressed})
+                   {"target": one, "targets": targets, "owner": owner, "count": len(findings), "regressed": regressed})
 
 
 def digest(r: dict, floor: str = FAIL) -> Message:
     new = r["new_or_regressed_fail"] + (r.get("new_or_regressed_warn", []) if floor == WARN else [])
     red = bool(r["new_or_regressed_fail"] or r["errored_targets"] or r["snoozes_expired"])
-    lines = [f"Snooze ended: {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}" for f in r["snoozes_expired"]]
+    lines = [f"Covers your tables: {', '.join(r['tables'])}"] if r.get("tables") else []
+    lines += [f"Snooze ended: {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}" for f in r["snoozes_expired"]]
     if r["errored_targets"]:
         lines.append("Errored: " + ", ".join(r["errored_targets"]))
     lines += [f"{f['severity']} {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}" for f in new[:15]]

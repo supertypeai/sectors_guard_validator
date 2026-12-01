@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 
 from postgrest.types import ReturnMethod
@@ -16,6 +16,7 @@ from . import events, messages
 from .core import WIB, iso_z, parse_ts
 from .destinations import DESTINATIONS, LEGACY, SendError
 from .messages import ALERT, DIGEST, REPORTED, REVIEW, SYSTEM, Message, at_least
+from .registry import tables_for
 
 logger = logging.getLogger(__name__)
 TABLE, CONFIG, KIND = "guard_delivery", "guard_setting", "destination"
@@ -33,7 +34,7 @@ EVENTS = {
     LEGACY: ("Legacy validator alerts", "Per-table emails from the legacy validators"),
 }
 DEFAULTS = {
-    "email": {"enabled": True, "events": [ALERT, DIGEST, SYSTEM, LEGACY], "target": {"backup": True}},
+    "email": {"enabled": True, "events": [ALERT, DIGEST, REVIEW, SYSTEM, LEGACY], "target": {"backup": False}},
     "viably": {"enabled": False, "events": [ALERT, DIGEST, REPORTED, REVIEW, SYSTEM], "target": {}},
     "webhook": {"enabled": True, "events": [ALERT, DIGEST, SYSTEM], "target": {}},
 }
@@ -99,60 +100,141 @@ def _enqueue(db, rows: list[dict]) -> None:
                                returning=ReturnMethod.minimal).execute()
 
 
-def publish(db, msg: Message, key: str, now: datetime | None = None) -> list[str]:
+def table_recipients(db, fresh: bool = False) -> dict[str, list[str]]:
+    hit = _cache.get("tables")
+    if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    try:
+        rows = db.table("validation_configs").select("table_name,email_recipients").execute().data or []
+    except Exception:
+        logger.warning("table recipients unavailable; using the shared list", exc_info=True)
+        rows = []
+    out = {r["table_name"]: [str(e).strip().lower() for e in r.get("email_recipients") or [] if str(e).strip()]
+           for r in rows}
+    _cache["tables"] = (time.monotonic(), out)
+    return out
+
+
+def finding_tables(f: dict) -> tuple:
+    return tables_for(f.get("target") or "", f.get("check_name"))
+
+
+def people_for(db, cfg: dict, tables) -> list[str]:
+    owned = table_recipients(db)
+    return sorted({p for t in tables for p in owned.get(t, [])}) or DESTINATIONS["email"].recipients(cfg)
+
+
+def per_person(db, cfg: dict, items: list, tables_of=finding_tables) -> dict[str, list]:
+    mine: dict = defaultdict(list)
+    for it in items:
+        for p in people_for(db, cfg, tables_of(it)):
+            mine[p].append(it)
+    return dict(mine)
+
+
+def grouped(plans: dict[str, tuple]) -> list[tuple[list[str], tuple]]:
+    groups: dict = defaultdict(list)
+    for person, plan in plans.items():
+        groups[(tuple(id(x) for x in plan[0]), *plan[1:])].append(person)
+    return [(people, plans[people[0]]) for people in groups.values()]
+
+
+def addressed(msg: Message, people: list[str]) -> Message:
+    msg.data = {**msg.data, "to": people}
+    return msg
+
+
+def publish(db, msg: Message, key: str, now: datetime | None = None, items: list | None = None,
+            make=None) -> list[str]:
     now = now or datetime.now(timezone.utc)
-    names = route(load(db), msg.event)
-    _enqueue(db, [_row(n, msg, key, now) for n in names])
+    cfgs = load(db)
+    names = route(cfgs, msg.event)
+    rows = []
+    for n in names:
+        if n == "email" and make and items:
+            rows += [_row(n, addressed(make(part), people), f"{key}:{_key(*people)}", now)
+                     for people, (part,) in grouped({p: (xs,) for p, xs in per_person(db, cfgs[n], items).items()})]
+        else:
+            rows.append(_row(n, msg, key, now))
+    _enqueue(db, rows)
     return names
 
 
 def _alerts(db):
-    return db.table(TABLE).select("destination,fingerprints,created_at").eq("event", ALERT).eq("test", False) \
-        .in_("status", list(SENT))
+    return db.table(TABLE).select("destination,fingerprints,created_at,to:message->data->to").eq("event", ALERT) \
+        .eq("test", False).in_("status", list(SENT))
 
 
-def alert_history(db, fingerprints: list[str], now: datetime) -> tuple[Counter, dict]:
+def _lanes(row: dict, shared: list[str]) -> list[str]:
+    if row["destination"] != "email":
+        return [row["destination"]]
+    return [f"email:{p}" for p in (row.get("to") or shared)]
+
+
+def alert_history(db, fingerprints: list[str], now: datetime, shared: list[str] = ()) -> tuple[Counter, dict]:
     midnight = now.astimezone(WIB).replace(hour=0, minute=0, second=0, microsecond=0)
     last: dict = {}
     try:
-        today = Counter(r["destination"] for r in _alerts(db).gte("created_at", iso_z(midnight)).execute().data or [])
+        today = Counter(lane for r in _alerts(db).gte("created_at", iso_z(midnight)).execute().data or []
+                        for lane in _lanes(r, shared))
         for i in range(0, len(fingerprints), FP_CHUNK):
             for r in (_alerts(db).ov("fingerprints", fingerprints[i:i + FP_CHUNK])
                       .gte("created_at", iso_z(now - timedelta(days=QUIET_DAYS))).execute().data or []):
                 at = parse_ts(r["created_at"])
-                for fp in r["fingerprints"] or []:
-                    last[(r["destination"], fp)] = max(last.get((r["destination"], fp), at), at)
+                for lane in _lanes(r, shared):
+                    for fp in r["fingerprints"] or []:
+                        last[(lane, fp)] = max(last.get((lane, fp), at), at)
     except Exception:
         logger.warning("alert history unavailable", exc_info=True)
         return Counter(), {}
     return today, last
 
 
-def plan_alerts(cfgs: dict, findings: list[dict], sent_today: Counter, last: dict,
-                now: datetime) -> dict[str, tuple[list, str]]:
-    def quiet(name: str, f: dict) -> bool:
-        at = last.get((name, f["fingerprint"]))
+def plan_alerts(cfgs: dict, findings: list[dict], sent_today: Counter, last: dict, now: datetime,
+                people: dict[str, list] | None = None) -> dict[str, tuple[list, str]]:
+    def quiet(lane: str, f: dict) -> bool:
+        at = last.get((lane, f["fingerprint"]))
         window = timedelta(hours=REGRESSED_QUIET_HOURS) if f.get("state") == "regressed" else timedelta(days=QUIET_DAYS)
         return at is not None and now - at < window
 
     out = {}
     for name in route(cfgs, ALERT):
-        picked = [f for f in findings if at_least(f["severity"], cfgs[name]["min_severity"]) and not quiet(name, f)]
-        if picked:
-            out[name] = (picked, "held" if sent_today[name] >= DAILY_CAP else "pending")
+        lanes = ({f"email:{p}": fs for p, fs in people.items()} if name == "email" and people is not None
+                 else {name: findings})
+        for lane, items in lanes.items():
+            picked = [f for f in items if at_least(f["severity"], cfgs[name]["min_severity"]) and not quiet(lane, f)]
+            if picked:
+                out[lane] = (picked, "held" if sent_today[lane] >= DAILY_CAP else "pending")
     return out
 
 
-def enqueue_alert(db, target: str, findings: list[dict], owner: str | None = None, now: datetime | None = None) -> None:
+def _fps(findings: list[dict]) -> list[str]:
+    return sorted(f["fingerprint"] for f in findings)
+
+
+def enqueue_alerts(db, batches: list[tuple[str, list, str | None]], now: datetime | None = None) -> None:
+    findings = [{**f, "target": f.get("target") or target} for target, fs, _ in batches for f in fs]
     if not findings:
         return
     now = now or datetime.now(timezone.utc)
     cfgs = load(db)
     if not route(cfgs, ALERT):
         return
-    plans = plan_alerts(cfgs, findings, *alert_history(db, [f["fingerprint"] for f in findings], now), now)
-    rows = [_row(name, messages.alert(target, picked, owner), _key(target, *sorted(f["fingerprint"] for f in picked)),
-                 now, status) for name, (picked, status) in plans.items()]
+    email = cfgs["email"]
+    history = alert_history(db, [f["fingerprint"] for f in findings], now, DESTINATIONS["email"].recipients(email))
+    rows = []
+    for target, fs, owner in batches:
+        plans = plan_alerts(cfgs, fs, *history, now, people={})
+        rows += [_row(lane, messages.alert(target, picked, owner), _key(target, *_fps(picked)), now, status)
+                 for lane, (picked, status) in plans.items()]
+    if "email" in route(cfgs, ALERT):
+        owners = {o for _, _, o in batches}
+        owner = owners.pop() if len(owners) == 1 else None
+        plans = plan_alerts(cfgs, findings, *history, now, per_person(db, email, findings))
+        for people, (picked, status) in grouped({lane.removeprefix("email:"): p for lane, p in plans.items()
+                                                 if lane.startswith("email:")}):
+            rows.append(_row("email", addressed(messages.alert(None, picked, owner), people),
+                             _key("email", *people, *_fps(picked)), now, status))
     _enqueue(db, rows)
 
 
@@ -172,8 +254,48 @@ def enqueue_digests(db, now: datetime, build, force: bool = False) -> list[str]:
         return []
     report = build(db, now)
     key = f"digest:{local:%Y-%m-%dT%H:%M}" if force else f"digest:{local.date()}"
-    _enqueue(db, [_row(n, messages.digest(report, cfgs[n]["min_severity"]), key, now) for n in due])
+    rows = []
+    for n in due:
+        floor = cfgs[n]["min_severity"]
+        if n != "email":
+            rows.append(_row(n, messages.digest(report, floor), key, now))
+            continue
+        for tables, people in digest_audience(db, cfgs[n]):
+            msg = messages.digest(scoped(report, tables) if tables else report, floor)
+            rows.append(_row(n, addressed(msg, people), f"{key}:{_key(*people)}", now))
+    _enqueue(db, rows)
     return due
+
+
+def digest_audience(db, cfg: dict) -> list[tuple[tuple, list[str]]]:
+    shared = set(DESTINATIONS["email"].recipients(cfg))
+    mine: dict = defaultdict(set)
+    for table, people in table_recipients(db).items():
+        for p in people:
+            mine[p].add(table)
+    plans = {p: () for p in shared} | {p: tuple(sorted(ts)) for p, ts in mine.items() if p not in shared}
+    groups: dict = defaultdict(list)
+    for person, tables in sorted(plans.items()):
+        groups[tables].append(person)
+    return list(groups.items())
+
+
+def scoped(r: dict, tables: tuple) -> dict:
+    mine = set(tables)
+
+    def keep(x: dict) -> bool:
+        return bool(mine & set(tables_for(x.get("target") or "", x.get("check_name"))))
+
+    def keep_target(t: str) -> bool:
+        return bool(mine & set(tables_for(t)))
+
+    l2 = r["layer2"]
+    return {**r, "tables": list(tables), "errored_targets": [t for t in r["errored_targets"] if keep_target(t)],
+            "open_by_target": {t: n for t, n in r["open_by_target"].items() if keep_target(t)},
+            "layer2": {**l2, "needs_person": [n for n in l2.get("needs_person", []) if keep(n)]} if l2["ok"] else l2,
+            **{k: [x for x in r.get(k, []) if keep(x)] for k in
+               ("snoozes_expired", "snoozes_expiring", "new_or_regressed_fail", "new_or_regressed_warn",
+                "setting_changes")}}
 
 
 def _update(db, row_id: int, values: dict) -> dict:

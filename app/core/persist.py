@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from postgrest.types import ReturnMethod
 
 from ..guard.core import iso_z
-from ..guard.delivery import enqueue_alert
+from ..guard.delivery import enqueue_alerts
 from ..guard.lifecycle import ACTIVE, REGRESS_DAYS, REPORTED, plan
 from .fetch import fetch_all, or_filter
 from .fingerprint import to_finding
@@ -82,7 +82,7 @@ def store_all(db, row: dict) -> int | None:
     return record_run(db, row)
 
 
-def record_run(db, result: dict) -> int | None:
+def record_run(db, result: dict, alerts: list | None = None) -> int | None:
     target = result.get("table_name") or "unknown"
     try:
         findings: dict[str, dict] = {}
@@ -116,7 +116,10 @@ def record_run(db, result: dict) -> int | None:
 
         db.table("guard_run").update({"finished_at": _now()}).eq("id", run_id).execute()
         try:
-            enqueue_alert(db, target, p.alertable, result.get("owner"), now)
+            if alerts is not None:
+                alerts.append((target, p.alertable, result.get("owner")))
+            else:
+                enqueue_alerts(db, [(target, p.alertable, result.get("owner"))], now)
         except Exception:
             logger.exception("alert failed for %s", target)
         return run_id

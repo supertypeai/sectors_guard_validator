@@ -83,7 +83,9 @@ class Email(Destination):
     secrets = (("AWS access key", "AWS_ACCESS_KEY_ID"), ("AWS secret key", "AWS_SECRET_ACCESS_KEY"))
 
     @staticmethod
-    def recipients(cfg: dict) -> list[str]:
+    def recipients(cfg: dict, msg: Message | None = None) -> list[str]:
+        if msg and msg.data.get("to"):
+            return list(msg.data["to"])
         stored = (cfg.get("target") or {}).get("recipients")
         if stored is not None:
             return list(stored)
@@ -114,11 +116,12 @@ class Email(Destination):
                 f"<ul style='padding-left:18px'>{items}</ul>{link}</div>")
 
     def send(self, msg, cfg, key):
-        if why := self.missing(msg.event, cfg):
+        to = self.recipients(cfg, msg)
+        if why := self.missing(msg.event, {**cfg, "target": {"recipients": to}}):
             raise SendError(why, permanent=True)
         try:
             out = boto3.client("ses", region_name=_env("AWS_REGION") or None).send_email(
-                Source=_env("DEFAULT_FROM_EMAIL"), Destination={"ToAddresses": self.recipients(cfg)},
+                Source=_env("DEFAULT_FROM_EMAIL"), Destination={"ToAddresses": to},
                 Message={"Subject": {"Data": msg.title[:150]},
                          "Body": {"Text": {"Data": msg.text()}, "Html": {"Data": self.html(msg)}}})
         except Exception as e:

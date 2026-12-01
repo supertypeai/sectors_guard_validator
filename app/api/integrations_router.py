@@ -8,24 +8,27 @@ from pydantic import BaseModel
 from ..database.connection import get_supabase_client
 from ..guard import delivery, events
 from ..guard.destinations import DESTINATIONS
+from ..guard.registry import CHECK_TABLES
 from .guard_router import _guarded, _need, _page
 
 integrations_router = APIRouter()
 Name = Literal["email", "viably", "webhook"]
 DELIVERY_COLS = ("id,created_at,destination,event,dedupe_key,severity,title,fingerprints,status,attempts,"
-                 "next_attempt_at,sent_at,error,ref,test,actor")
+                 "next_attempt_at,sent_at,error,ref,test,actor,to:message->data->to")
 
 
 def _view(name: str, cfg: dict) -> dict:
     return {**cfg, **DESTINATIONS[name].describe(cfg)}
 
 
-def _legacy_tables(db) -> list[dict]:
-    try:
-        rows = db.table("validation_configs").select("table_name,email_recipients").order("table_name").execute().data
-    except Exception:
-        return []
-    return [{"table": r["table_name"], "recipients": r.get("email_recipients") or []} for r in rows or []]
+def _tables(db) -> list[dict]:
+    owned = delivery.table_recipients(db, fresh=True)
+    used: dict = {}
+    for (target, _), tables in CHECK_TABLES.items():
+        for t in tables:
+            used.setdefault(t, []).append(target)
+    return [{"table": t, "recipients": owned.get(t, []), "targets": sorted(set(used.get(t, []))),
+             "legacy": t in owned} for t in sorted(set(owned) | set(used))]
 
 
 @integrations_router.get("/integrations")
@@ -34,7 +37,7 @@ def integrations():
     cfgs = delivery.load(db, fresh=True)
     return {"destinations": [_view(n, c) for n, c in cfgs.items()],
             "events": [{"key": k, "label": label, "description": d} for k, (label, d) in delivery.EVENTS.items()],
-            "stored": any(c["stored"] for c in cfgs.values()), "legacy_tables": _legacy_tables(db),
+            "stored": any(c["stored"] for c in cfgs.values()), "tables": _tables(db),
             "limits": {"daily_cap": delivery.DAILY_CAP, "quiet_days": delivery.QUIET_DAYS,
                        "max_attempts": delivery.MAX_ATTEMPTS}}
 
@@ -84,20 +87,30 @@ def retry_delivery(delivery_id: int, body: Actor):
 
 class TableRecipients(BaseModel):
     actor: str
-    recipients: list[str]
+    tables: dict[str, list[str]]
 
 
-@integrations_router.put("/integrations/email/tables/{table}")
-def save_table_recipients(table: str, body: TableRecipients):
+@integrations_router.put("/integrations/email/tables")
+def save_table_recipients(body: TableRecipients):
     db, actor = get_supabase_client(), _need(body.actor, "actor")
-    emails = _guarded(delivery.clean_target, "email", {"recipients": body.recipients})["recipients"]
-    old = db.table("validation_configs").select("email_recipients").eq("table_name", table).limit(1).execute().data
-    if not old:
-        raise HTTPException(404, f"no legacy config for {table}")
-    db.table("validation_configs").update({"email_recipients": emails}).eq("table_name", table).execute()
-    events.record(db, actor, "integration", target=table,
-                  summary=f"Email recipients for {table}: {', '.join(old[0].get('email_recipients') or []) or 'default'}"
-                          f" → {', '.join(emails) or 'default'}",
-                  detail={"destination": "email", "kind": "table_recipients", "table": table,
-                          "old": old[0].get("email_recipients"), "new": emails})
-    return {"table": table, "recipients": emails}
+    known = {t["table"] for t in _tables(db)}
+    if unknown := sorted(set(body.tables) - known):
+        raise HTTPException(404, f"unknown table: {', '.join(unknown)}")
+    wanted = {t: _guarded(delivery.clean_target, "email", {"recipients": r})["recipients"] for t, r in body.tables.items()}
+    old = {r["table_name"]: r.get("email_recipients") or [] for r in db.table("validation_configs")
+           .select("table_name,email_recipients").in_("table_name", list(wanted)).execute().data or []}
+    for table, emails in wanted.items():
+        if table not in old:
+            db.table("validation_configs").insert({"table_name": table, "email_recipients": emails,
+                                                   "validation_types": [], "config_data": {}}).execute()
+        elif old[table] != emails:
+            db.table("validation_configs").update({"email_recipients": emails}).eq("table_name", table).execute()
+        else:
+            continue
+        events.record(db, actor, "integration", target=table,
+                      summary=f"Email recipients for {table}: {', '.join(old.get(table) or []) or 'shared list'}"
+                              f" → {', '.join(emails) or 'shared list'}",
+                      detail={"destination": "email", "kind": "table_recipients", "table": table,
+                              "old": old.get(table), "new": emails})
+    delivery.table_recipients(db, fresh=True)
+    return {"tables": _tables(db)}

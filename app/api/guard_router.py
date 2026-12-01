@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import date, datetime, timedelta, timezone
@@ -63,7 +64,9 @@ async def run(req: RunRequest):
     if unknown:
         raise HTTPException(404, f"unknown targets: {unknown}")
     db = get_supabase_client()
-    results = [await run_target(db, TARGETS[n]) for n in req.targets]
+    alerts: list = []
+    results = [await run_target(db, TARGETS[n], alerts=alerts) for n in req.targets]
+    await asyncio.to_thread(delivery.enqueue_alerts, db, alerts)
     delivery.kick(db)
     for r in results:
         events.record(db, req.actor, "run", target=r["table_name"],

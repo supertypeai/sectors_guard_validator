@@ -51,6 +51,22 @@ LEGACY_SETTINGS = {
 }
 
 
+def _tables(check) -> tuple:
+    own = getattr(check, "table", None) or next((spec.table for spec in check.loads.values()), None)
+    return (own,) if own else ()
+
+
+CHECK_TABLES = {(t.name, c.name): _tables(c) for t in TARGETS.values() for c in t.checks}
+
+
+def tables_for(target: str, check: str | None = None) -> tuple:
+    if (target, check) in CHECK_TABLES:
+        return CHECK_TABLES[(target, check)]
+    if target not in TARGETS:
+        return (target,)
+    return tuple(dict.fromkeys(x for (t, _), tables in CHECK_TABLES.items() if t == target for x in tables))
+
+
 def specs() -> dict:
     out = {(t.name, c.name): c.settings for t in TARGETS.values() for c in t.checks}
     out.update(LEGACY_SETTINGS)

@@ -178,6 +178,7 @@ def report(db, actor: str, target: str, message: str, severity: str, key: dict, 
     db.table("guard_finding").upsert(row).execute()
     event_id = events.record(db, actor, "report", target=target, check=REPORTED, fingerprints=[fp],
                              summary=f"{severity} · {message[:200]}", detail={"details": details[:4000]})
-    if delivery.publish(db, messages.reported(row, actor, details), f"reported:{fp}:{iso}", now):
+    if delivery.publish(db, messages.reported(row, actor, details), f"reported:{fp}:{iso}", now, [row],
+                        lambda part: messages.reported(part[0], actor, details)):
         delivery.kick(db)
     return {"fingerprint": fp, "created": True, "state": "open", "event_id": event_id}

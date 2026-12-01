@@ -116,7 +116,8 @@ def ingest(db, notes, exported: dict, model: str, now: datetime | None = None) -
     _record(db, PASS, None, len(rows))
     needs = [{**by_fp[n["fingerprint"]], **n} for n in rows if n["label"] == "needs_person"]
     if needs:
-        delivery.publish(db, messages.review(needs), f"review:{exported['input_hash']}")
+        delivery.publish(db, messages.review(needs), f"review:{exported['input_hash']}", items=needs,
+                         make=messages.review)
     return len(rows)
 
 

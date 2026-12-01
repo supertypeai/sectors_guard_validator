@@ -61,10 +61,10 @@ def _layer2(db, runs: list, since: str) -> dict:
     last = runs[-1] if runs else None
     if last is None or last["status"] != PASS:
         return {"ok": False, "error": (last or {}).get("error") or "no run in 24h"}
-    rows = fetch_all(lambda: db.table("guard_finding").select("fingerprint,review").gte("review->>at", since),
-                     order=("fingerprint",))
-    notes = [{"fingerprint": r["fingerprint"], "label": r["review"]["label"],
-              "explanation": r["review"].get("explanation", "")} for r in rows]
+    rows = fetch_all(lambda: db.table("guard_finding").select("fingerprint,target,check_name,review")
+                     .gte("review->>at", since), order=("fingerprint",))
+    notes = [{"fingerprint": r["fingerprint"], "target": r.get("target"), "check_name": r.get("check_name"),
+              "label": r["review"]["label"], "explanation": r["review"].get("explanation", "")} for r in rows]
     return {"ok": True, "labels": dict(Counter(n["label"] for n in notes)),
             "needs_person": [n for n in notes if n["label"] == "needs_person"][:10]}
 

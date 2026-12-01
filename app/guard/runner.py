@@ -70,7 +70,8 @@ def upstream_block(db, target, ctx) -> str | None:
     return None
 
 
-async def run_target(db, target, now: datetime | None = None, store: bool = True, full: bool = False) -> dict:
+async def run_target(db, target, now: datetime | None = None, store: bool = True, full: bool = False,
+                     alerts: list | None = None) -> dict:
     ctx = RunContext(now or datetime.now(timezone.utc), full)
     blocked = await asyncio.to_thread(upstream_block, db, target, ctx)
     settings = await asyncio.to_thread(SettingsStore.load, db)
@@ -103,7 +104,7 @@ async def run_target(db, target, now: datetime | None = None, store: bool = True
         "blocked": blocked,
     }
     if store and not blocked:
-        await asyncio.to_thread(record_run, db, result)
+        await asyncio.to_thread(record_run, db, result, alerts)
     return result
 
 
@@ -114,9 +115,10 @@ async def run_due(db, now: datetime | None = None, store: bool = True) -> list[d
     sweep = local.weekday() == SWEEP_WEEKDAY and local.hour == SWEEP_HOUR_WIB
     if sweep:
         targets += [t for t in TARGETS.values() if t.windowed and t not in targets]
-    results = [await run_target(db, t, now, store, full=sweep and t.windowed) for t in targets]
+    alerts: list = []
+    results = [await run_target(db, t, now, store, full=sweep and t.windowed, alerts=alerts) for t in targets]
     if store:
-        await asyncio.to_thread(deliver_due, db, now)
+        await asyncio.to_thread(deliver_due, db, now, alerts)
         if local.hour == PRUNE_HOUR_WIB:
             await asyncio.to_thread(prune, db)
     return results
@@ -129,8 +131,9 @@ def prune(db) -> None:
         logger.exception("guard_prune failed")
 
 
-def deliver_due(db, now: datetime) -> None:
+def deliver_due(db, now: datetime, alerts: list = ()) -> None:
     try:
+        delivery.enqueue_alerts(db, list(alerts), now)
         delivery.enqueue_digests(db, now, report.build)
         delivery.dispatch(db)
     except Exception:

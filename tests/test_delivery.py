@@ -21,15 +21,14 @@ def f(fp, sev="FAIL", state="open"):
     return {"fingerprint": fp, "severity": sev, "state": state, "check_name": "c", "message": fp}
 
 
-def test_email_is_backup_unless_nothing_else_subscribes(monkeypatch):
-    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
-    assert delivery.route(cfgs(), "alert") == ["email"]
+def test_backup_email_only_when_nothing_else_subscribes(monkeypatch):
     monkeypatch.setenv("ALERT_WEBHOOK_URL", "http://hook")
-    assert delivery.route(cfgs(), "alert") == ["webhook"]
-    assert delivery.route(cfgs(webhook={"enabled": False}), "alert") == ["email"]
-    assert delivery.route(cfgs(webhook={"mode": "digest"}), "alert") == ["email"]
-    assert delivery.route(cfgs(email={"target": {"backup": False}}), "alert") == ["email", "webhook"]
-    assert delivery.backups(cfgs(), "alert", "webhook") == ["email"]
+    assert delivery.route(cfgs(), "alert") == ["email", "webhook"]
+    backup = {"target": {"backup": True}}
+    assert delivery.route(cfgs(email=backup), "alert") == ["webhook"]
+    assert delivery.route(cfgs(email=backup, webhook={"enabled": False}), "alert") == ["email"]
+    assert delivery.route(cfgs(email=backup, webhook={"mode": "digest"}), "alert") == ["email"]
+    assert delivery.backups(cfgs(email=backup), "alert", "webhook") == ["email"]
 
 
 def test_alert_plan_threshold_quiet_regression_and_cap():
@@ -43,6 +42,78 @@ def test_alert_plan_threshold_quiet_regression_and_cap():
     assert plans["email"][1] == "pending"
     assert [x["fingerprint"] for x in plans["viably"][0]] == ["new", "warn", "back"]
     assert plans["viably"][1] == "held"
+
+
+OWNERS = {"idx_daily_data": ["ana@x.io", "bo@x.io"], "idx_filings": ["bo@x.io"], "idx_news": []}
+
+
+@pytest.fixture
+def routed(monkeypatch):
+    monkeypatch.delenv("ALERT_WEBHOOK_URL", raising=False)
+    out = {"rows": [], "cfgs": cfgs(email={"target": {"recipients": ["team@x.io"], "backup": False}}),
+           "history": (Counter(), {})}
+    monkeypatch.setattr(delivery, "load", lambda db, fresh=False: out["cfgs"])
+    monkeypatch.setattr(delivery, "table_recipients", lambda db, fresh=False: OWNERS)
+    monkeypatch.setattr(delivery, "alert_history", lambda db, fps, now, shared=(): out["history"])
+    monkeypatch.setattr(delivery, "_enqueue", lambda db, rows: out["rows"].extend(rows))
+    return out
+
+
+def sent(rows):
+    return {tuple(r["message"]["data"]["to"]): (sorted(r["fingerprints"]), r["status"]) for r in rows}
+
+
+def tf(fp, target, check):
+    return {**f(fp), "target": target, "check_name": check}
+
+
+PRICES, FILINGS, CRON = (tf("p", "tier1_prices", "freshness:idx_daily_data"),
+                         tf("q", "filings", "price_in_day_range"), tf("c", "pipeline_health", "pg_cron"))
+
+
+def test_alerts_one_email_per_person_for_their_tables_and_unowned_to_shared(routed):
+    delivery.enqueue_alerts(None, [("tier1_prices", [PRICES], "o"), ("filings", [FILINGS], "o"),
+                                   ("pipeline_health", [CRON], "o")], NOW)
+    assert sent(routed["rows"]) == {("ana@x.io",): (["p"], "pending"), ("bo@x.io",): (["p", "q"], "pending"),
+                                    ("team@x.io",): (["c"], "pending")}
+    assert all(r["destination"] == "email" for r in routed["rows"])
+
+
+def test_alert_quiet_and_cap_are_per_person(routed):
+    routed["history"] = (Counter({"email:bo@x.io": delivery.DAILY_CAP}), {("email:ana@x.io", "p"): NOW - timedelta(hours=1)})
+    delivery.enqueue_alerts(None, [("tier1_prices", [PRICES], None)], NOW)
+    assert sent(routed["rows"]) == {("bo@x.io",): (["p"], "held")}
+
+
+def test_people_with_the_same_findings_share_one_message(routed):
+    delivery.enqueue_alerts(None, [("tier1_prices", [tf("r", "tier1_prices", "freshness:idx_daily_data")], None)], NOW)
+    assert sent(routed["rows"]) == {("ana@x.io", "bo@x.io"): (["r"], "pending")}
+
+
+def test_review_and_reported_route_by_table(routed):
+    notes = [{**PRICES, "explanation": "x"}, {**CRON, "explanation": "y"}]
+    delivery.publish(None, messages.review(notes), "review:h", NOW, notes, messages.review)
+    assert sent(routed["rows"]) == {("ana@x.io", "bo@x.io"): (["p"], "pending"), ("team@x.io",): (["c"], "pending")}
+
+
+def test_digest_full_for_shared_list_and_scoped_for_owners(routed):
+    report = {"new_or_regressed_fail": [PRICES, FILINGS, CRON], "new_or_regressed_warn": [], "errored_targets": ["filings"],
+              "snoozes_expired": [], "snoozes_expiring": [], "setting_changes": [],
+              "open_by_target": {"filings": 1, "tier1_prices": 2}, "held_alerts": 0, "older_than_14d": 0,
+              "layer2": {"ok": False, "error": "x"}, "agreement": {"reviewed": 0}, "expected_expiring": [], "targets_ran": 3, "targets_known": 3}
+    routed["cfgs"]["email"]["digest_hour"] = NOW.astimezone(delivery.WIB).hour
+    delivery.enqueue_digests(None, NOW, lambda db, now: report)
+    by = {tuple(r["message"]["data"]["to"]): r["message"] for r in routed["rows"]}
+    assert set(by) == {("team@x.io",), ("ana@x.io",), ("bo@x.io",)}
+    assert by[("team@x.io",)]["fingerprints"] == ["p", "q", "c"]
+    assert by[("ana@x.io",)]["fingerprints"] == ["p"] and "Errored" not in " ".join(by[("ana@x.io",)]["lines"])
+    assert by[("bo@x.io",)]["fingerprints"] == ["p", "q"] and "Errored: filings" in by[("bo@x.io",)]["lines"]
+
+
+def test_email_sends_to_the_addressed_people_not_the_shared_list():
+    msg = delivery.addressed(messages.system("x"), ["ana@x.io"])
+    assert destinations.Email.recipients({"target": {"recipients": ["team@x.io"]}}, msg) == ["ana@x.io"]
+    assert destinations.Email.recipients({"target": {"recipients": ["team@x.io"]}}) == ["team@x.io"]
 
 
 @pytest.fixture
@@ -71,7 +142,7 @@ def test_retry_until_final_then_fail_over_to_backup(monkeypatch, sink, error, at
             raise error
         return "ref-1"
     monkeypatch.setattr(destinations.DESTINATIONS["webhook"], "send", send)
-    out = delivery.deliver(None, row(attempts), cfgs(), NOW)
+    out = delivery.deliver(None, row(attempts), cfgs(email={"target": {"backup": True}}), NOW)
     assert out["status"] == status and out["attempts"] == attempts + 1
     assert [r["destination"] for r in sink["enqueued"]] == (["email"] if failover else [])
     assert all(r["dedupe_key"] == "k:backup" for r in sink["enqueued"])
