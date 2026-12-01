@@ -76,7 +76,7 @@ def deliveries(destination: str | None = None, status: str | None = None, limit:
         q = q.eq("destination", destination)
     if status:
         q = q.eq("status", status)
-    res = q.order("id", desc=True).range(offset, offset + limit - 1).execute()
+    res = q.order("id", desc=True).range(offset, offset + limit).execute()
     return {"deliveries": res.data or [], "total": res.count or 0}
 
 
