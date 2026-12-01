@@ -208,8 +208,8 @@ def plan_alerts(cfgs: dict, findings: list[dict], sent_today: Counter, last: dic
     return out
 
 
-def _fps(findings: list[dict]) -> list[str]:
-    return sorted(f["fingerprint"] for f in findings)
+def _episode(findings: list[dict], now: datetime) -> list:
+    return [now.astimezone(WIB).date(), *sorted(f"{f['fingerprint']}:{f.get('state')}" for f in findings)]
 
 
 def enqueue_alerts(db, batches: list[tuple[str, list, str | None]], now: datetime | None = None) -> None:
@@ -221,20 +221,21 @@ def enqueue_alerts(db, batches: list[tuple[str, list, str | None]], now: datetim
     if not route(cfgs, ALERT):
         return
     email = cfgs["email"]
-    history = alert_history(db, [f["fingerprint"] for f in findings], now, DESTINATIONS["email"].recipients(email))
+    today, last = alert_history(db, [f["fingerprint"] for f in findings], now, DESTINATIONS["email"].recipients(email))
     rows = []
     for target, fs, owner in batches:
-        plans = plan_alerts(cfgs, fs, *history, now, people={})
-        rows += [_row(lane, messages.alert(target, picked, owner), _key(target, *_fps(picked)), now, status)
+        plans = plan_alerts(cfgs, fs, today, last, now, people={})
+        today.update(lane for lane, (_, status) in plans.items() if status == "pending")
+        rows += [_row(lane, messages.alert(target, picked, owner), _key(target, *_episode(picked, now)), now, status)
                  for lane, (picked, status) in plans.items()]
     if "email" in route(cfgs, ALERT):
         owners = {o for _, _, o in batches}
         owner = owners.pop() if len(owners) == 1 else None
-        plans = plan_alerts(cfgs, findings, *history, now, per_person(db, email, findings))
+        plans = plan_alerts(cfgs, findings, today, last, now, per_person(db, email, findings))
         for people, (picked, status) in grouped({lane.removeprefix("email:"): p for lane, p in plans.items()
                                                  if lane.startswith("email:")}):
             rows.append(_row("email", addressed(messages.alert(None, picked, owner), people),
-                             _key("email", *people, *_fps(picked)), now, status))
+                             _key("email", *people, *_episode(picked, now)), now, status))
     _enqueue(db, rows)
 
 

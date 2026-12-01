@@ -90,6 +90,26 @@ def test_people_with_the_same_findings_share_one_message(routed):
     assert sent(routed["rows"]) == {("ana@x.io", "bo@x.io"): (["r"], "pending")}
 
 
+def test_a_regression_gets_its_own_alert_but_a_retried_run_dedupes(routed):
+    def keys(state, now):
+        routed["rows"].clear()
+        delivery.enqueue_alerts(None, [("tier1_prices", [{**PRICES, "state": state}], None)], now)
+        return {(r["destination"], r["dedupe_key"]) for r in routed["rows"]}
+
+    first = keys("open", NOW)
+    assert keys("open", NOW + timedelta(hours=1)) == first
+    assert not keys("regressed", NOW) & first
+    assert not keys("open", NOW + timedelta(days=3)) & first
+
+
+def test_daily_cap_counts_alerts_planned_earlier_in_the_same_run(routed):
+    routed["cfgs"]["webhook"]["enabled"] = True
+    routed["history"] = (Counter(webhook=delivery.DAILY_CAP - 1), {})
+    batches = [(f"t{i}", [tf(f"x{i}", f"t{i}", "c")], None) for i in range(4)]
+    delivery.enqueue_alerts(None, batches, NOW)
+    assert [r["status"] for r in routed["rows"] if r["destination"] == "webhook"] == ["pending", "held", "held", "held"]
+
+
 def test_review_and_reported_route_by_table(routed):
     notes = [{**PRICES, "explanation": "x"}, {**CRON, "explanation": "y"}]
     delivery.publish(None, messages.review(notes), "review:h", NOW, notes, messages.review)
