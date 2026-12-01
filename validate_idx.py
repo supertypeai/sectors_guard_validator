@@ -64,11 +64,8 @@ async def validate_all_idx_tables(send_email: bool = True):
     
     # Define IDX tables to validate
     idx_tables = [
-        'idx_combine_financials_annual',
-        'idx_combine_financials_quarterly',
         'index_daily_data',
         'idx_daily_data',
-        'idx_dividend',
         'idx_all_time_price',
         'idx_news',
         'sgx_company_report',

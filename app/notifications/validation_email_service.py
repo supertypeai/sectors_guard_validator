@@ -18,6 +18,8 @@ from email.mime.text import MIMEText
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..database.connection import get_supabase_client
+from ..guard import delivery
+from ..guard.destinations import DESTINATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +68,9 @@ class ValidationEmailService:
         """
         try:
             explicit_recipients = bool(recipient_emails)
+            if not explicit_recipients and delivery.legacy_recipients(self.supabase) is None:
+                logger.info(f"Legacy validator emails are off in Integrations; skipping {table_name}")
+                return True
             if not recipient_emails:
                 recipient_emails = await self._get_email_recipients(table_name)
             
@@ -82,15 +87,16 @@ class ValidationEmailService:
             anomalies_count = validation_results.get('anomalies_count', 0)
             subject = f"Sectors Guard Alert: {table_name} - {anomalies_count} validation issues detected"
             
+            delivered = 0
             for recipient_email in recipient_emails:
                 success = await self._send_validation_email(recipient_email, table_name, validation_results, json_file_path)
+                self._log_alert_sent([recipient_email], subject, "sent" if success else "failed")
                 if success:
+                    delivered += 1
                     logger.info(f"Validation alert sent successfully to {recipient_email}")
                 else:
                     logger.error(f"Failed to send validation alert to {recipient_email}")
-            
-            self._log_alert_sent(recipient_emails, subject)
-            return True
+            return delivered > 0
             
         except Exception as e:
             logger.error(f"Error sending validation alert: {e}")
@@ -1134,11 +1140,7 @@ class ValidationEmailService:
             return self._get_default_recipients()
     
     def _get_default_recipients(self) -> List[str]:
-        """Get default email recipients from environment variables"""
-        recipients_str = os.getenv("DEFAULT_EMAIL_RECIPIENTS", "")
-        if recipients_str:
-            return [email.strip() for email in recipients_str.split(",") if email.strip()]
-        return []
+        return DESTINATIONS["email"].recipients(delivery.load(self.supabase)["email"])
 
     def _cooldown_elapsed(self, table_name: str) -> bool:
         """True if no alert for table_name was sent within ALERT_COOLDOWN_HOURS."""
@@ -1160,13 +1162,13 @@ class ValidationEmailService:
             logger.warning(f"Cooldown check failed for {table_name}, sending anyway: {e}")
             return True
 
-    def _log_alert_sent(self, recipients: List[str], subject: str) -> None:
-        """Record a sent alert in email_logs for cooldown tracking."""
+    def _log_alert_sent(self, recipients: List[str], subject: str, status: str) -> None:
+        """Record an alert delivery attempt in email_logs; only 'sent' rows start the cooldown."""
         try:
             self.supabase.table("email_logs").insert({
                 "recipients": recipients,
                 "subject": subject,
-                "status": "sent",
+                "status": status,
             }).execute()
         except Exception as e:
             logger.warning(f"Failed to log sent alert: {e}")

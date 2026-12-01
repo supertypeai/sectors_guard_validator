@@ -1,7 +1,7 @@
 ﻿import pandas as pd
 import numpy as np
 from typing import Dict, List, Any, Optional, Tuple
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import re
@@ -10,7 +10,22 @@ import pytz
 import json
 
 from .data_validator import DataValidator
+from ..core.calendar import TradingCalendar, is_stale
+from ..core.fetch import fetch_table
+from ..core.persist import record_run
+from ..guard.settings import SettingsStore
+from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
+
+EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
+
+
+class FetchError(RuntimeError):
+    pass
+
+
+class NoDataError(RuntimeError):
+    pass
 
 class IDXFinancialValidator(DataValidator):
     """
@@ -21,14 +36,11 @@ class IDXFinancialValidator(DataValidator):
         super().__init__()
         self.supabase = get_supabase_client()
         self.idx_tables = {
-            'idx_combine_financials_annual': self._validate_financial_annual,
-            'idx_combine_financials_quarterly': self._validate_financial_quarterly,
             'idx_financial_sheets_annual': self._validate_financial_sheets_annual,
             'idx_financial_sheets_quarterly': self._validate_financial_sheets_quarterly,
             'idx_daily_data': self._validate_daily_data,
             'idx_daily_data_completeness': self._validate_daily_data_completeness_and_coverage,
             'index_daily_data': self._validate_index_daily_data,
-            'idx_dividend': self._validate_dividend,
             'idx_upcoming_dividend': self._validate_upcoming_dividend,
             'idx_all_time_price': self._validate_all_time_price,
             'idx_filings': self._validate_filings,
@@ -45,6 +57,7 @@ class IDXFinancialValidator(DataValidator):
         }
         # Cache for IDXIC reference data
         self._idxic_cache = None
+        self.settings = SettingsStore()
 
     @staticmethod
     def _compute_net_shares(price_transactions: list[dict]):
@@ -145,13 +158,15 @@ class IDXFinancialValidator(DataValidator):
             return await super().validate_table(table_name)
         
         try:
-            # Get table data with date filtering. Helper returns the applied start/end (may be defaulted)
+            self.settings = await asyncio.to_thread(SettingsStore.load, self.supabase)
             data, applied_start, applied_end = await self._fetch_table_data_with_filter(table_name, start_date, end_date)
+            if data.empty and table_name not in EMPTY_OK_TABLES:
+                raise NoDataError(f"0 rows fetched for {table_name} in window {applied_start}..{applied_end}")
 
             # Run IDX-specific validation
             results = {
                 "table_name": table_name,
-                "validation_timestamp": datetime.now().isoformat(),
+                "validation_timestamp": datetime.now(timezone.utc).isoformat(),
                 "total_rows": len(data),
                 "anomalies_count": 0,
                 "anomalies": [],
@@ -160,7 +175,8 @@ class IDXFinancialValidator(DataValidator):
                 "date_filter": {
                     "start_date": applied_start,
                     "end_date": applied_end
-                } if applied_start or applied_end else None
+                } if applied_start or applied_end else None,
+                "settings": self.settings.used,
             }
             
             if not data.empty:
@@ -223,8 +239,7 @@ class IDXFinancialValidator(DataValidator):
             if results["anomalies_count"] > 0:
                 results["status"] = "flagged"
             
-            # Store results (only flagged)
-            await self._store_validation_results(results)
+            await self._persist(results, all_anomalies)
             
             # Return all anomalies for API response
             results["anomalies"] = all_anomalies
@@ -236,12 +251,31 @@ class IDXFinancialValidator(DataValidator):
             
             return results
         except Exception as e:
-            return {
+            err = {
                 "table_name": table_name,
                 "status": "error",
                 "error": str(e),
-                "validation_timestamp": datetime.now().isoformat()
+                "total_rows": 0,
+                "anomalies_count": 1,
+                "anomalies": [{
+                    "type": "no_data" if isinstance(e, NoDataError) else "validation_error",
+                    "message": str(e),
+                    "severity": "flagged",
+                }],
+                "validations_performed": [],
+                "validation_timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            try:
+                await self._persist(err)
+            except Exception as store_err:
+                print(f"❌ [Validator] Could not store error result for {table_name}: {store_err}")
+            return err
+
+    async def _persist(self, results: Dict[str, Any], all_anomalies: Optional[list] = None) -> None:
+        await self._store_validation_results(results)
+        await asyncio.to_thread(record_run, self.supabase, {
+            **results, "anomalies": results.get("anomalies", []) if all_anomalies is None else all_anomalies})
+
     async def _fetch_table_data_with_filter(self, table_name: str, start_date: Optional[str] = None, end_date: Optional[str] = None) -> Tuple[pd.DataFrame, Optional[str], Optional[str]]:
         """Fetch data from Supabase table with optional date filtering and SGX top 50 filtering"""
         try:
@@ -251,24 +285,15 @@ class IDXFinancialValidator(DataValidator):
             # Alias mapping: some validator entries are logical/pseudo tables mapped to a real table
             alias_map = {
                 'idx_daily_data_completeness': 'idx_daily_data',
-                'idx_broker_summary_daily_completeness': 'idx_broker_summary_daily'
+                'idx_broker_summary_daily_completeness': 'idx_broker_summary_daily',
+                'idx_sector_reports': 'idx_sector_report',
             }
             query_table = alias_map.get(table_name, table_name)
 
             jakarta_tz = pytz.timezone('Asia/Jakarta')
             today = pd.Timestamp(datetime.now(jakarta_tz).date())
-            # Special default window for completeness: target only the previous business day
-            if table_name == 'idx_daily_data_completeness' and not start_date and not end_date:
-                # If today is Monday (0), go back 3 days to Friday; otherwise go back 1 day
-                days = 3 if today.weekday() == 0 else 1
-                target = (today - timedelta(days=days))
-                start_date = target.isoformat()
-                end_date = start_date
-            # Broker completeness window: previous business day (reuses same today computation above)
-            if table_name == 'idx_broker_summary_daily_completeness' and not start_date and not end_date:
-                target = self._prev_business_day(today)
-                start_date = target.isoformat()
-                end_date = start_date
+            if table_name in ('idx_daily_data_completeness', 'idx_broker_summary_daily_completeness') and not start_date and not end_date:
+                start_date = end_date = self._prev_business_day(today).isoformat()
             if query_table == 'idx_daily_data' and not start_date and not end_date:
                 start_date = (today - timedelta(days=7)).isoformat()
                 end_date = (today - timedelta(days=1)).isoformat()
@@ -316,8 +341,7 @@ class IDXFinancialValidator(DataValidator):
                         resp = q.execute()
                         return getattr(resp, 'data', None) or []
                     except Exception as err:
-                        print(f"⚠️  [Validator] Failed idx_agm query on {date_col}: {err}")
-                        return []
+                        raise FetchError(f"idx_agm.{date_col}: {err}") from err
 
                 rec_rows = _fetch_agm_by_date_column('recording_date')
                 agm_rows = _fetch_agm_by_date_column('agm_date')
@@ -344,32 +368,21 @@ class IDXFinancialValidator(DataValidator):
 
                 df = pd.DataFrame(merged_rows) if merged_rows else pd.DataFrame()
             else:
-                query = self.supabase.table(query_table).select("*")
+                def build():
+                    query = self.supabase.table(query_table).select("*")
+                    if date_filter_column and start_date:
+                        query = query.gte(date_filter_column, start_date)
+                    if date_filter_column and end_date:
+                        query = query.lte(date_filter_column, end_date)
+                    return query
 
-                # If we have a target column and a start/end, apply inclusive filters
-                if date_filter_column and (start_date or end_date):
-                    try:
-                        start_val = start_date
-                        end_val = end_date
-                        if start_val:
-                            query = query.gte(date_filter_column, start_val)
-                        if end_val:
-                            query = query.lte(date_filter_column, end_val)
-                    except Exception as err:
-                        print(f"⚠️  [Validator] Failed to apply server-side date filters for {table_name}.{date_filter_column}: {err}")
-
-                # Limit to 600 rows with the newest timestamps for idx_filings
-                if query_table == 'idx_filings':
-                    query = query.order('timestamp', desc=True).limit(600)
-
-                # Execute base query
                 try:
-                    response = query.execute()
-                    raw_data = getattr(response, 'data', None)
-                    # print(f"🧪 [Validator] Raw response type={type(raw_data)} length={len(raw_data) if raw_data is not None else 'None'}")
+                    if query_table == 'idx_filings':
+                        raw_data = build().order('timestamp', desc=True).limit(600).execute().data
+                    else:
+                        raw_data = fetch_table(build, query_table)
                 except Exception as err:
-                    print(f"❌ [Validator] Supabase query error for {query_table} (alias of {table_name}): {err}")
-                    raw_data = None
+                    raise FetchError(f"{query_table}: {err}") from err
                 df = pd.DataFrame(raw_data) if raw_data else pd.DataFrame()
 
             # Client-side top 50 by market cap only
@@ -485,14 +498,11 @@ class IDXFinancialValidator(DataValidator):
             
             # Return DataFrame and the applied start/end so caller can reflect actual filter used
             return df, start_date, end_date
+        except FetchError:
+            raise
         except Exception as e:
-            # Return empty DataFrame if table doesn't exist or error occurs
-            return pd.DataFrame(), start_date, end_date
+            raise FetchError(f"{table_name}: {e}") from e
     
-    def _tolerance(self, base: pd.Series, rel: float, abs_tol: float) -> pd.Series:
-        """Return tolerance per-row combining relative & absolute materiality."""
-        return np.maximum(base.abs() * rel, abs_tol)
-
     def _to_json_serializable(self, obj):
         """Convert numpy/pandas types to JSON serializable Python types."""
         if pd.isna(obj):
@@ -508,437 +518,6 @@ class IDXFinancialValidator(DataValidator):
         elif isinstance(obj, np.ndarray):
             return obj.tolist()
         return obj
-
-    async def _add_identity_anomalies(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
-        """Check core accounting identities (Metrik 1)."""
-        anomalies: List[Dict[str, Any]] = []
-        if df.empty:
-            return anomalies
-        x = df.copy()
-        if 'date' in x.columns:
-            try:
-                x['date'] = pd.to_datetime(x['date'])
-            except Exception:
-                pass
-        # 1. Assets = Liabilities + Equity (or Stockholders Equity fallback)
-        # Exclude Islamic banks which have different accounting standards
-        if 'total_assets' in x.columns and 'total_liabilities' in x.columns:
-            equity_col = 'total_equity'
-            if equity_col:
-                # Skip rows with any null component (do NOT coerce to 0)
-                subset = x[['total_assets','total_liabilities',equity_col]].copy()
-                
-                # Exclude Islamic banks from this validation
-                islamic_banks = ['BANK.JK', 'BRIS.JK', 'BSIM.JK', 'PNBS.JK', 'BTPS.JK']
-                if 'symbol' in x.columns:
-                    subset = subset[~x['symbol'].isin(islamic_banks)]
-                
-                subset_non_null = subset.dropna(how='any')
-                if not subset_non_null.empty:
-                    lhs = subset_non_null['total_assets']
-                    rhs = subset_non_null['total_liabilities'] + subset_non_null[equity_col]
-                    tol = self._tolerance(lhs, 0.1, 1e9)
-                    mask = (lhs - rhs).abs() > tol
-                    for idx, r in subset_non_null[mask].iterrows():
-                        diff = float(r['total_assets'] - (r['total_liabilities'] + r[equity_col]))
-                        base = float(r['total_assets']) if r['total_assets'] not in (0, None, np.nan) else 1.0
-                        diff_pct = abs(diff) / abs(base) * 100.0
-                        # Severity grouping per requirement
-                        if diff_pct > 11.0:
-                            severity = 'flagged'
-                        elif diff_pct > 5.0:
-                            severity = 'info'
-                        else:
-                            severity = 'info'
-                        anomalies.append({
-                            "type": "identity_violation",
-                            "metric": "assets=liabilities+equity",
-                            "message": "Assets do not equal Liabilities plus Equity",
-                            "symbol": x.loc[idx].get('symbol'),
-                            "date": x.loc[idx].get('date').strftime('%Y-%m-%d') if isinstance(x.loc[idx].get('date'), (pd.Timestamp, datetime)) else x.loc[idx].get('date'),
-                            "difference": diff,
-                            "difference_pct": diff_pct,
-                            "severity": severity
-                        })
-        # 2. Net loan = Gross loan - Allowance (allowance absolute)
-        if all(c in x.columns for c in ['gross_loan', 'allowance_for_loans', 'net_loan']):
-            subset = x[['gross_loan','allowance_for_loans','net_loan']].copy().dropna(how='any')
-            if not subset.empty:
-                expected = subset['gross_loan'] - subset['allowance_for_loans'].abs()
-                tol = self._tolerance(expected, 0.02, 1e9)
-                diff_series = subset['net_loan'] - expected
-                mask = diff_series.abs() > tol
-                for idx, diff_val in diff_series[mask].items():
-                    base = abs(expected.loc[idx]) if expected.loc[idx] not in (0, None, np.nan) else 1.0
-                    anomalies.append({
-                        "type": "identity_violation",
-                        "metric": "net_loan=gross_loan-allowance",
-                        "message": "Net loan does not equal Gross loan minus Allowance",
-                        "symbol": x.loc[idx].get('symbol'),
-                        "date": x.loc[idx].get('date').strftime('%Y-%m-%d') if isinstance(x.loc[idx].get('date'), (pd.Timestamp, datetime)) else x.loc[idx].get('date'),
-                        "difference": float(diff_val),
-                        "difference_pct": (abs(diff_val) / base * 100.0) if base else None,
-                        "severity": "info"
-                    })
-        # 3. EBT ≈ Earnings + Tax (+ Minorities optional)
-        if all(c in x.columns for c in ['earnings_before_tax', 'earnings', 'tax']):
-            subset_cols = ['earnings_before_tax','earnings','tax'] + (['minorities'] if 'minorities' in x.columns else [])
-            subset = x[subset_cols].dropna(how='any')
-            if not subset.empty:
-                ebt = subset['earnings_before_tax']
-                opt = subset['earnings'] + subset['tax']
-                opt2 = opt + (subset['minorities'] if 'minorities' in subset.columns else 0)
-                tol = self._tolerance(ebt, 0.05, 1e9)
-                mask = ((ebt - opt).abs() > tol) & ((ebt - opt2).abs() > tol)
-                for idx in subset[mask].index:
-                    diff1 = float(ebt.loc[idx] - opt.loc[idx])
-                    base = abs(ebt.loc[idx]) if ebt.loc[idx] not in (0, None, np.nan) else 1.0
-                    anomalies.append({
-                        "type": "identity_violation",
-                        "metric": "ebt≈earnings+tax(+minorities)",
-                        "message": "EBT does not equal Earnings plus Tax (plus Minorities)",
-                        "symbol": x.loc[idx].get('symbol'),
-                        "date": x.loc[idx].get('date').strftime('%Y-%m-%d') if isinstance(x.loc[idx].get('date'), (pd.Timestamp, datetime)) else x.loc[idx].get('date'),
-                        "difference": diff1,
-                        "difference_pct": abs(diff1) / base * 100.0,
-                        "severity": "info"
-                    })
-        # 4. Net cash flow = CFO + CFI + CFF
-        if all(c in x.columns for c in ['net_operating_cash_flow','net_investing_cash_flow','net_financing_cash_flow','net_cash_flow']):
-            # Rows where any component (including target) null
-            required_cols = ['net_operating_cash_flow','net_investing_cash_flow','net_financing_cash_flow','net_cash_flow']
-            # First mark rows where net_cash_flow is missing but components present
-            comp_present_mask = x[['net_operating_cash_flow','net_investing_cash_flow','net_financing_cash_flow']].notna().all(axis=1)
-            ncf_missing_mask = x['net_cash_flow'].isna() & comp_present_mask
-            for idx in x[ncf_missing_mask].index:
-                anomalies.append({
-                    "type": "data_missing",
-                    "metric": "net_cash_flow",
-                    "message": "Net cash_flow value missing while components present (skipped identity check)",
-                    "symbol": x.loc[idx].get('symbol'),
-                    "date": x.loc[idx].get('date').strftime('%Y-%m-%d') if isinstance(x.loc[idx].get('date'), (pd.Timestamp, datetime)) else x.loc[idx].get('date'),
-                    "severity": "info"
-                })
-            # Evaluate only fully non-null rows
-            subset = x[required_cols].dropna(how='any')
-            if not subset.empty:
-                expected = subset['net_operating_cash_flow'] + subset['net_investing_cash_flow'] + subset['net_financing_cash_flow']
-                ncf = subset['net_cash_flow']
-                tol = self._tolerance(expected, 0.05, 1e9)
-                diff_series = ncf - expected
-                mask = diff_series.abs() > tol
-                for idx, diff_val in diff_series[mask].items():
-                    base = abs(expected.loc[idx]) if expected.loc[idx] not in (0, None, np.nan) else 1.0
-                    anomalies.append({
-                        "type": "identity_violation",
-                        "metric": "net_cash_flow=sum(CFO,CFI,CFF)",
-                        "message": "Net cash flow does not equal the sum of CFO, CFI, and CFF",
-                        "symbol": x.loc[idx].get('symbol'),
-                        "date": x.loc[idx].get('date').strftime('%Y-%m-%d') if isinstance(x.loc[idx].get('date'), (pd.Timestamp, datetime)) else x.loc[idx].get('date'),
-                        "difference": float(diff_val),
-                        "difference_pct": (abs(diff_val) / base * 100.0) if base else None,
-                        "severity": "info"
-                    })
-        # 5. Free cash flow = CFO - Capex (skip if sub_sector_id==19)
-        if all(c in x.columns for c in ['free_cash_flow','net_operating_cash_flow','capital_expenditure','symbol']):
-            for _, r in x.iterrows():
-                symbol = r.get('symbol')
-                try:
-                    result = await self._get_company_data(symbol)
-                    if hasattr(result, 'empty') and not result.empty:
-                        sub_sector_id = int(result.iloc[0].get('sub_sector_id', None))
-                    if sub_sector_id == 19:
-                        continue  # skip FCF check for sub_sector_id 19
-                    expected = r['net_operating_cash_flow'] - r['capital_expenditure']
-                    fcf = r['free_cash_flow']
-                    tol = max(abs(expected) * 0.05, 5e8)
-                    if abs(fcf - expected) > tol:
-                        anomalies.append({
-                            "type": "identity_violation",
-                            "metric": "free_cash_flow=CFO-capex",
-                            "message": "Free cash flow does not equal CFO minus Capex",
-                            "symbol": symbol,
-                            "date": r.get('date').strftime('%Y-%m-%d') if isinstance(r.get('date'), (pd.Timestamp, datetime)) else r.get('date'),
-                            "severity": "info"
-                        })
-                except Exception:
-                    pass
-        
-        # 6. Total revenue ≈ net_interest_income + non_interest_income (DISABLED - high false positive)
-        if 'total_revenue' in x.columns and ('net_interest_income' in x.columns or 'non_interest_income' in x.columns):
-            comp = x.get('net_interest_income', pd.Series([0]*len(x))).fillna(0) + x.get('non_interest_income', pd.Series([0]*len(x))).fillna(0)
-            total_rev = x['total_revenue'].fillna(0)
-            # Only check if components are material (>10% of total revenue)
-            material_mask = comp.abs() > (total_rev.abs() * 0.1)
-            tol = self._tolerance(total_rev, 0.25, 1e9)  # Increased tolerance to 25%
-            mask = material_mask & ((total_rev - comp).abs() > tol)
-            for _, r in x[mask].iterrows():
-                anomalies.append({
-                    "type": "identity_violation",
-                    "metric": "total_revenue≈net_interest+non_interest",
-                    "message": "Total revenue does not equal the sum of Net Interest Income and Non-Interest Income",
-                    "symbol": r.get('symbol'),
-                    "date": r.get('date').strftime('%Y-%m-%d') if isinstance(r.get('date'), (pd.Timestamp, datetime)) else r.get('date'),
-                    "severity": "info"
-                })
-        # 7. Deposits composition
-        if all(c in x.columns for c in ['total_deposit','current_account','savings_account','time_deposit']):
-            comp = x['current_account'].fillna(0) + x['savings_account'].fillna(0) + x['time_deposit'].fillna(0)
-            total_dep = x['total_deposit'].fillna(0)
-            tol = self._tolerance(total_dep, 0.03, 1e9)
-            mask = (total_dep - comp).abs() > tol
-            for _, r in x[mask].iterrows():
-                anomalies.append({
-                    "type": "identity_violation",
-                    "metric": "total_deposit=components",
-                    "message": "Total deposit does not equal the sum of Current Account, Savings Account, and Time Deposit",
-                    "symbol": r.get('symbol'),
-                    "date": r.get('date').strftime('%Y-%m-%d') if isinstance(r.get('date'), (pd.Timestamp, datetime)) else r.get('date'),
-                    "severity": "info"
-                })
-        print(f"Found {len(anomalies)} identity anomalies")
-        return anomalies
-
-    def _add_ratio_anomalies(self, df: pd.DataFrame) -> List[Dict[str, Any]]:
-        """Check core banking ratios (Metrik 2)."""
-        anomalies: List[Dict[str, Any]] = []
-        if df.empty:
-            return anomalies
-        x = df.copy()
-        if 'date' in x.columns:
-            try:
-                x['date'] = pd.to_datetime(x['date'])
-            except Exception:
-                pass
-        for _, r in x.iterrows():
-            sym = r.get('symbol')
-            date_val = r.get('date')
-            date_str = date_val.strftime('%Y-%m-%d') if isinstance(date_val, (pd.Timestamp, datetime)) else date_val
-            # Skip Islamic banks for LDR validation
-            islamic_banks = ['BANK.JK', 'BRIS.JK', 'BSIM.JK', 'PNBS.JK', 'BTPS.JK']
-            if sym in islamic_banks:
-                continue
-                
-            # LDR
-            if r.get('gross_loan') not in (None, np.nan) and r.get('total_deposit') not in (None, 0, np.nan):
-                try:
-                    ldr = r['gross_loan'] / r['total_deposit'] if r['total_deposit'] else None
-                except Exception:
-                    ldr = None
-                if ldr is not None and (ldr < 0.4 or ldr > 1.3):
-                    anomalies.append({
-                        "type": "ratio_out_of_range",
-                        "metric": "ldr",
-                        "message": "LDR does not equal Gross Loan divided by Total Deposit (ldr < 0.4 or ldr > 1.3)",
-                        "symbol": sym,
-                        "date": date_str,
-                        "value": float(ldr),
-                        "severity": "info"
-                    })
-            # CASA
-            if all(k in r.index for k in ['current_account','savings_account','time_deposit']):
-                total_dep_parts = sum([v for v in [r.get('current_account'), r.get('savings_account'), r.get('time_deposit')] if pd.notna(v)])
-                if total_dep_parts and pd.notna(r.get('current_account')) and pd.notna(r.get('savings_account')):
-                    casa = (r['current_account'] + r['savings_account']) / total_dep_parts if total_dep_parts else None
-                    if casa is not None and (casa < 0 or casa > 1):
-                        anomalies.append({
-                            "type": "ratio_out_of_range",
-                            "metric": "casa",
-                            "message": "CASA does not equal the sum of Current Account and Savings Account divided by Total Deposit",
-                            "symbol": sym,
-                            "date": date_str,
-                            "value": float(casa),
-                            "severity": "info"
-                        })
-            # CAR
-            if 'total_capital' in r.index and 'total_risk_weighted_asset' in r.index and r.get('total_risk_weighted_asset') not in (None,0,np.nan):
-                try:
-                    car = r['total_capital'] / r['total_risk_weighted_asset'] if r['total_risk_weighted_asset'] else None
-                except Exception:
-                    car = None
-                if car is not None and car < 0.1:
-                    anomalies.append({
-                        "type": "ratio_out_of_range",
-                        "metric": "car",
-                        "message": "CAR does not equal Total Capital divided by Total Risk Weighted Asset",
-                        "symbol": sym,
-                        "date": date_str,
-                        "value": float(car),
-                        "severity": "info"
-                    })
-            # NIM proxy
-            if r.get('net_interest_income') not in (None, np.nan) and r.get('total_assets') not in (None, 0, np.nan):
-                try:
-                    nim_proxy = r['net_interest_income'] / r['total_assets'] if r['total_assets'] else None
-                except Exception:
-                    nim_proxy = None
-                # Adjusted range: -2% to 25% (more realistic for Indonesian banks in volatile conditions)
-                if nim_proxy is not None and (nim_proxy < -0.02 or nim_proxy > 0.25):
-                    anomalies.append({
-                        "type": "ratio_out_of_range",
-                        "metric": "nim_proxy",
-                        "message": f"NIM proxy {nim_proxy*100:.2f}% is outside reasonable range (-2% to 25%)",
-                        "symbol": sym,
-                        "date": date_str,
-                        "value": float(nim_proxy),
-                        "severity": "info"
-                    })
-            # Cost to income
-            if r.get('operating_expense') not in (None, np.nan):
-                income_components = 0.0
-                for k in ['net_interest_income','non_interest_income']:
-                    if k in r.index and pd.notna(r.get(k)):
-                        income_components += r.get(k)
-                if income_components:
-                    try:
-                        cir = r['operating_expense'] / income_components if income_components else None
-                    except Exception:
-                        cir = None
-                    # Only flag extreme cases: <0% or >300% (digital banks can have high CIR initially)
-                    if cir is not None and (cir < 0 or cir > 3.0):
-                        anomalies.append({
-                            "type": "ratio_out_of_range",
-                            "metric": "cost_to_income",
-                            "message": f"Cost to Income Ratio {cir*100:.1f}% is extremely high (>300%) or negative",
-                            "symbol": sym,
-                            "date": date_str,
-                            "value": float(cir),
-                            "severity": "info"
-                        })
-            # Coverage ratio
-            if r.get('allowance_for_loans') not in (None, np.nan) and r.get('gross_loan') not in (None, 0, np.nan):
-                try:
-                    coverage = abs(r['allowance_for_loans']) / r['gross_loan'] if r['gross_loan'] else None
-                except Exception:
-                    coverage = None
-                # Only flag extreme cases: >50% (very conservative) or negative
-                if coverage is not None and (coverage < 0 or coverage > 0.5):
-                    anomalies.append({
-                        "type": "ratio_out_of_range",
-                        "metric": "coverage_ratio",
-                        "message": f"Coverage ratio {coverage*100:.1f}% is extremely high (>50%) indicating over-provisioning",
-                        "symbol": sym,
-                        "date": date_str,
-                        "value": float(coverage),
-                        "severity": "info"
-                    })
-        return anomalies
-    
-    async def _validate_financial_annual(self, data: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Validate idx_combine_financials_annual table
-        Condition: absolute change per annual > 50%, but check average changes per period
-        """
-        anomalies = []
-        
-        try:
-            # Ensure we have required columns
-            required_cols = ['date', 'symbol', 'revenue', 'earnings', 'total_assets']
-            missing_cols = [col for col in required_cols if col not in data.columns]
-            
-            if missing_cols:
-                anomalies.append({
-                    "type": "missing_required_columns",
-                    "columns": missing_cols,
-                    "message": f"Missing required columns: {', '.join(missing_cols)}",
-                    "severity": "flagged"
-                })
-                return {"anomalies": anomalies}
-            
-            # Convert date to datetime and extract year
-            data = data.copy()
-            data['date'] = pd.to_datetime(data['date'])
-            data['year'] = data['date'].dt.year
-            
-            # Group by symbol and analyze year-over-year changes
-            financial_metrics = ['revenue', 'earnings', 'total_assets']
-            available_metrics = [col for col in financial_metrics if col in data.columns]
-            
-            for symbol in data['symbol'].unique():
-                symbol_data = data[data['symbol'] == symbol].sort_values('year')
-                
-                if len(symbol_data) < 2:
-                    continue  # Need at least 2 years of data
-                
-                for metric in available_metrics:
-                    if metric not in symbol_data.columns:
-                        continue
-                    
-                    # Skip if all values are null/NaN for this metric
-                    if symbol_data[metric].isna().all():
-                        continue
-                    
-                    # Calculate year-over-year percentage changes
-                    symbol_data = symbol_data.copy()
-                    symbol_data[f'{metric}_pct_change'] = symbol_data[metric].pct_change(fill_method=None) * 100
-                    
-                    # Get changes excluding first row (which will be NaN)
-                    changes = symbol_data[f'{metric}_pct_change'].dropna()
-                    
-                    if len(changes) == 0:
-                        continue
-                    
-                    # MORE STRINGENT: Calculate average absolute change and use higher threshold
-                    avg_abs_change = changes.abs().mean()
-                    
-                    # Only flag if:
-                    # 1. Change > 75% (increased from 50%)
-                    # 2. Change > 2x average (increased from 1.5x)
-                    # 3. At least 2 extreme changes to avoid one-off events
-                    extreme_pct_changes = changes[(changes.abs() > 75) & (changes.abs() > (avg_abs_change * 2.0))]
-                    
-                    # Only trigger if multiple extreme changes (more than 1)
-                    if len(extreme_pct_changes) > 1:
-                        years_affected = symbol_data[symbol_data[f'{metric}_pct_change'].abs() > 75]['year'].tolist()
-                        
-                        anomalies.append({
-                            "type": "extreme_annual_change",
-                            "symbol": symbol,
-                            "metric": metric,
-                            "years_affected": years_affected,
-                            "extreme_pct_changes": extreme_pct_changes.tolist(),
-                            "avg_abs_change": round(avg_abs_change, 2),
-                            "message": f"Symbol {symbol}: {metric} shows multiple extreme annual changes (>75%) in years {years_affected}. Average absolute change: {avg_abs_change:.1f}%",
-                            "severity": "flagged"
-                        })
-            # Revenue should be greater than earnings
-            if all(col in data.columns for col in ['revenue', 'earnings']):
-                rev = pd.to_numeric(data['revenue'], errors='coerce')
-                earn = pd.to_numeric(data['earnings'], errors='coerce')
-                mask = rev.notna() & earn.notna() & (rev <= earn)
-                for idx in data[mask].index:
-                    date_val = data.loc[idx].get('date')
-                    date_str = date_val.strftime('%Y-%m-%d') if isinstance(date_val, (pd.Timestamp, datetime)) else date_val
-                    anomalies.append({
-                        "type": "business_rule_violation",
-                        "metric": "revenue>earnings",
-                        "message": "Revenue should be greater than Earnings (annual)",
-                        "symbol": data.loc[idx].get('symbol'),
-                        "date": date_str,
-                        "revenue": float(rev.loc[idx]) if pd.notna(rev.loc[idx]) else None,
-                        "earnings": float(earn.loc[idx]) if pd.notna(earn.loc[idx]) else None,
-                        "severity": "flagged"
-                    })
-            # Tambah Metrik 1 & 2 (hanya yang akurat)
-            # Only run identity/ratio checks if we have sufficient data volume
-            if len(data) > 10:  # Avoid ratio checks on small datasets
-                critical_identities = await self._add_identity_anomalies(data)
-                critical_ratios = self._add_ratio_anomalies(data)
-                anomalies.extend(critical_identities)
-                anomalies.extend(critical_ratios)
-                    
-            # if len(anomalies) > 1:
-            #     for anomaly in anomalies:
-            #         print(anomaly['message'])
-        
-        except Exception as e:
-            anomalies.append({
-                "type": "validation_error",
-                "message": f"Error validating annual financial data: {str(e)}",
-                "severity": "flagged"
-            })
-        
-        return {"anomalies": anomalies}
 
     async def _validate_index_daily_data(self, data: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -1013,104 +592,6 @@ class IDXFinancialValidator(DataValidator):
                 "details": {}
             })
 
-        return {"anomalies": anomalies}
-    
-    async def _validate_financial_quarterly(self, data: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Validate idx_combine_financials_quarterly table
-        Condition: absolute change per quarter > 50%, but check average changes per period
-        """
-        anomalies = []
-        try:
-            # Ensure we have required columns
-            required_cols = ['date', 'symbol', 'total_revenue', 'earnings', 'total_assets']
-            missing_cols = [col for col in required_cols if col not in data.columns]
-            if missing_cols:
-                anomalies.append({
-                    "type": "missing_required_columns",
-                    "columns": missing_cols,
-                    "message": f"Missing required columns: {', '.join(missing_cols)}",
-                    "severity": "flagged"
-                })
-                return {"anomalies": anomalies}
-            
-            # Create period identifier
-            data = data.copy()
-            data['date'] = pd.to_datetime(data['date'])
-
-            # Group by symbol and analyze year-over-year changes
-            financial_metrics = ['total_revenue', 'earnings', 'total_assets']
-            available_metrics = [col for col in financial_metrics if col in data.columns]
-
-            for symbol in data['symbol'].unique():
-                symbol_data = data[data['symbol'] == symbol].sort_values('date')
-                if len(symbol_data) < 4:
-                    continue  # Need at least 4 quarters of data
-                for metric in available_metrics:
-                    if metric not in symbol_data.columns:
-                        continue
-                    if symbol_data[metric].isna().all():
-                        continue
-                    symbol_data = symbol_data.copy()
-                    symbol_data[f'{metric}_pct_change'] = symbol_data[metric].pct_change(fill_method=None) * 100
-                    changes = symbol_data[f'{metric}_pct_change'].dropna()
-                    if len(changes) == 0:
-                        continue
-                    avg_abs_change = changes.abs().mean()
-                    
-                    # MORE STRINGENT for quarterly: 
-                    # 1. Change > 100% (doubled from 50% - quarterly can be more volatile)
-                    # 2. Change > 2.5x average (increased from 1.5x)
-                    # 3. At least 2 extreme changes to avoid seasonal/one-off events
-                    extreme_pct_changes = changes[(changes.abs() > 100) & (changes.abs() > (avg_abs_change * 2.5))]
-                    
-                    # Only trigger if multiple extreme changes
-                    if len(extreme_pct_changes) > 1:
-                        periods_affected = symbol_data[symbol_data[f'{metric}_pct_change'].abs() > 100]['date'].dt.strftime('%Y-%m-%d').tolist()
-                        anomalies.append({
-                            "type": "extreme_quarterly_change",
-                            "symbol": symbol,
-                            "metric": metric,
-                            "periods_affected": periods_affected,
-                            "extreme_pct_changes": extreme_pct_changes.tolist(),
-                            "avg_abs_change": round(avg_abs_change, 2),
-                            "message": f"Symbol {symbol}: {metric} shows multiple extreme quarterly changes (>100%) in periods {periods_affected}. Average absolute change: {avg_abs_change:.1f}%",
-                            "severity": "flagged"
-                        })
-            # total_revenue should be greater than earnings
-            if all(col in data.columns for col in ['total_revenue', 'earnings']):
-                trev = pd.to_numeric(data['total_revenue'], errors='coerce')
-                earn = pd.to_numeric(data['earnings'], errors='coerce')
-                mask = trev.notna() & earn.notna() & (trev <= earn)
-                for idx in data[mask].index:
-                    date_val = data.loc[idx].get('date')
-                    date_str = date_val.strftime('%Y-%m-%d') if isinstance(date_val, (pd.Timestamp, datetime)) else date_val
-                    anomalies.append({
-                        "type": "business_rule_violation",
-                        "metric": "revenue>earnings",
-                        "message": "Total Revenue should be greater than Earnings (quarterly)",
-                        "symbol": data.loc[idx].get('symbol'),
-                        "date": date_str,
-                        "total_revenue": float(trev.loc[idx]) if pd.notna(trev.loc[idx]) else None,
-                        "earnings": float(earn.loc[idx]) if pd.notna(earn.loc[idx]) else None,
-                        "severity": "flagged"
-                    })
-            # Only run identity/ratio checks if we have sufficient data volume
-            if len(data) > 10:  # Avoid ratio checks on small datasets
-                critical_identities = await self._add_identity_anomalies(data)
-                critical_ratios = self._add_ratio_anomalies(data)
-                anomalies.extend(critical_identities)
-                anomalies.extend(critical_ratios)
-                    
-            # if len(anomalies) > 1:
-            #     for anomaly in anomalies:
-            #         print(anomaly['message'])
-        except Exception as e:
-            anomalies.append({
-                "type": "validation_error",
-                "message": f"Error validating quarterly financial data: {str(e)}",
-                "severity": "flagged"
-            })
         return {"anomalies": anomalies}
     
     async def _validate_financial_sheets_annual(self, data: pd.DataFrame) -> Dict[str, Any]:
@@ -1400,15 +881,14 @@ class IDXFinancialValidator(DataValidator):
             data = data.copy()
             data['date'] = pd.to_datetime(data['date'], errors='coerce')
 
+            max_pct = self.settings.get("idx_daily_data", "price_move")["max_abs_pct"]
             for symbol in data['symbol'].unique():
                 symbol_data = data[data['symbol'] == symbol].sort_values('date')
                 if len(symbol_data) < 2:
                     continue  # Need at least 2 days of data
-                # Calculate daily price changes
                 symbol_data = symbol_data.copy()
                 symbol_data['price_pct_change'] = symbol_data['close'].pct_change() * 100
-                # Find days with >35% price change
-                extreme_pct_changes = symbol_data[symbol_data['price_pct_change'].abs() > 35]
+                extreme_pct_changes = symbol_data[symbol_data['price_pct_change'].abs() > max_pct]
                 if len(extreme_pct_changes) > 0:
                     for _, row in extreme_pct_changes.iterrows():
                         anomalies.append({
@@ -1618,6 +1098,7 @@ class IDXFinancialValidator(DataValidator):
         3) historical_financials: percent change per period checks
         """
         anomalies: List[Dict[str, Any]] = []
+        sgx_lag = self.settings.get("sgx_company_report", "staleness")["lag_days"]
         try:
             x = data.copy()
             print(f"ðŸ¢ [SGX Validator] Validating {len(x)} companies (top 50 by market cap)")
@@ -1714,12 +1195,11 @@ class IDXFinancialValidator(DataValidator):
                             "severity": "flagged"
                         })
                     else:
-                        yesterday = today_sg - timedelta(days=1)
-                        if latest_date != today_sg or latest_date != yesterday:
+                        if is_stale(latest_date, today_sg, TradingCalendar.for_market("SGX"), lag=sgx_lag):
                             anomalies.append({
                                 "type": "staleness",
                                 "metric": "close.latest_date",
-                                "message": f"Latest close date {latest_date} does not equal today's Singapore date {today_sg}",
+                                "message": f"Latest close date {latest_date} is more than {sgx_lag} SGX trading days before {today_sg}",
                                 "symbol": sym,
                                 "latest_close_date": latest_date.isoformat(),
                                 "today_sg": today_sg.isoformat(),
@@ -1791,146 +1271,6 @@ class IDXFinancialValidator(DataValidator):
 
         return {"anomalies": anomalies}
     
-    async def _validate_dividend(self, data: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Validate idx_dividend table
-        Conditions:
-        1. average yield per year >= 30%
-        2. yield (average) per year change >= 10%
-        3. dividend_original must be >= 1 rupiah
-        """
-        anomalies = []
-        try:
-            # Work on a copy and normalize common alias column names that appear in different pipelines
-            data = data.copy()
-            required_cols = ['symbol', 'yield', 'date']
-            missing_cols = [col for col in required_cols if col not in data.columns]
-            if missing_cols:
-                anomalies.append({
-                    "type": "missing_required_columns",
-                    "columns": missing_cols,
-                    "message": f"Missing required columns: {', '.join(missing_cols)}",
-                    "severity": "flagged"
-                })
-                return {"anomalies": anomalies}
-
-            if 'dividend_original' not in data.columns:
-                anomalies.append({
-                    "type": "missing_required_columns",
-                    "columns": ['dividend_original'],
-                    "message": "Missing required column: dividend_original",
-                    "severity": "flagged"
-                })
-            else:
-                dividend_original = pd.to_numeric(data['dividend_original'], errors='coerce')
-                invalid_mask = dividend_original.notna() & (dividend_original < 1)
-                for idx in data[invalid_mask].index:
-                    date_val = data.loc[idx].get('date')
-                    date_str = date_val.strftime('%Y-%m-%d') if isinstance(date_val, (pd.Timestamp, datetime)) else date_val
-                    anomalies.append({
-                        "type": "invalid_dividend_original",
-                        "metric": "dividend_original",
-                        "message": "dividend_original must be >= 1 rupiah",
-                        "symbol": data.loc[idx].get('symbol'),
-                        "date": date_str,
-                        "value": float(dividend_original.loc[idx]) if pd.notna(dividend_original.loc[idx]) else None,
-                        "severity": "flagged"
-                    })
-
-            # Parse dates with coercion so bad values become NaT (we will report these later)
-            try:
-                data['date'] = pd.to_datetime(data['date'], errors='coerce')
-            except KeyError:
-                anomalies.append({
-                    "type": "missing_required_columns",
-                    "columns": ['date'],
-                    "message": "Missing required column: date",
-                    "severity": "flagged"
-                })
-                return {"anomalies": anomalies}
-            # data = data[~data['yield'].isna()]
-            data['year'] = data['date'].dt.year
-
-            for symbol in data['symbol'].unique():
-                symbol_data = data[data['symbol'] == symbol]
-                # data daily
-                try:
-                    daily_data = await self._fetch_ticker_data('idx_daily_data', symbol)
-                except Exception as e:
-                    daily_data = None
-                if symbol_data.empty:
-                    continue
-                # yield per tahun >= 30%
-                yearly_yield = symbol_data.groupby('year')['yield'].sum()
-                yearly_div = symbol_data.groupby('year')['dividend'].sum()
-                this_year = datetime.now().year
-
-                # Calculate average yield for this year
-                avg_close_this_year = None
-                if daily_data is not None:
-                    
-                    # Normalize date column in daily_data too (may have different column names)
-                    if 'date' not in daily_data.columns:
-                        # Try common daily data date aliases
-                        date_aliases = ['trading_date', 'trade_date', 'date_trading', 'timestamp']
-                        for alias in date_aliases:
-                            if alias in daily_data.columns:
-                                daily_data['date'] = daily_data[alias]
-                                break
-                    
-                    if 'date' in daily_data.columns:
-                        daily_data['date'] = pd.to_datetime(daily_data['date'], errors='coerce')
-                        daily_this_symbol = daily_data[(daily_data['symbol'] == symbol) & (daily_data['date'].dt.year == this_year)]
-                        
-                        if not daily_this_symbol.empty:
-                            avg_close_this_year = daily_this_symbol['close'].mean()
-                        # print(f"Average close price for {symbol} this year: {avg_close_this_year}")
-                    else:
-                        # If daily_data has no recognizable date column, skip this year calculation
-                        pass
-
-                div_this_year = yearly_div.get(this_year)
-                yield_this_year = None
-                if div_this_year is not None and avg_close_this_year is not None and avg_close_this_year != 0:
-                    yield_this_year = div_this_year / avg_close_this_year
-
-                if yield_this_year is not None:
-                    yearly_yield.loc[this_year] = yield_this_year
-
-                high_yield_years = yearly_yield[yearly_yield >= 0.3]
-                if not high_yield_years.empty:
-                    for year, avg_yield in high_yield_years.items():
-                        anomalies.append({
-                            "type": "high_average_yield_per_year",
-                            "symbol": symbol,
-                            "year": int(year),
-                            "average_yield": float(avg_yield),
-                            "message": f"symbol {symbol} year {year}: Average yield {avg_yield*100:.2f}% >= 30%",
-                            "severity": "info"
-                        })
-                yearly_yield_sorted = yearly_yield.sort_index()
-                
-                yearly_yield_change = yearly_yield_sorted.diff().abs()
-                
-                large_changes = yearly_yield_change[yearly_yield_change >= 0.1]
-                if not large_changes.empty:
-                    for year, change in large_changes.items():
-                        anomalies.append({
-                            "type": "large_average_yield_change_per_year",
-                            "symbol": symbol,
-                            "year": int(year),
-                            "yield_change": float(change),
-                            "message": f"symbol {symbol} year {year}: Yield change {change*100:.2f}% >= 20%",
-                            "severity": "info"
-                        })
-        except Exception as e:
-            anomalies.append({
-                "type": "validation_error",
-                "message": f"Error validating dividend data: {str(e)}",
-                "severity": "flagged"
-            })
-        return {"anomalies": anomalies}
-
     async def _validate_upcoming_dividend(self, data: pd.DataFrame) -> Dict[str, Any]:
         """
         Validate idx_upcoming_dividend table
@@ -2249,13 +1589,13 @@ class IDXFinancialValidator(DataValidator):
 
                     anomalies.append({
                         "type": "holding_mismatch",
+                        "record_id": record_id,
                         "symbol": symbol,
                         "message": f"Holding mismatch for {symbol} (ID: {record_id}): holding_before {int(row['holding_before']):,} + net shares {net_shares:,} (from price_transaction) = expected holding_after {expected:,}, but recorded holding_after is {actual:,}",
                         "severity": "flagged"
                     })
 
             # Detect transaction prices that are likely total transaction values.
-            price_correction_candidate_record_ids = set()
 
             for symbol, symbol_filings in data.groupby('symbol'):
                 transaction_dates = []
@@ -2395,7 +1735,6 @@ class IDXFinancialValidator(DataValidator):
                         share_count_is_wrong = divisor != amount_transacted
 
                         record_id = self._to_json_serializable(filing.get('id'))
-                        price_correction_candidate_record_ids.add(record_id)
 
                         if share_count_is_wrong:
                             message = (
@@ -2424,72 +1763,6 @@ class IDXFinancialValidator(DataValidator):
                             "severity": "flagged"
                         })
 
-            # Compare filing price with the daily close on the filing date.
-            for idx, filing in data.iterrows():
-                try:
-                    if filing.get('id') in price_correction_candidate_record_ids:
-                        continue
-
-                    # Validate price
-                    if pd.isna(filing['price']) or filing['price'] == '':
-                        continue
-
-                    filing_price = float(filing['price'])
-                    filing_date = filing['date']
-
-                    # Handle tickers as list or string
-                    ticker = filing['symbol']
-
-                    try:
-                        daily_data = await self._fetch_ticker_data(
-                            'idx_daily_data',
-                            ticker,
-                            start_date=filing_date.isoformat(),
-                            end_date=filing_date.isoformat(),
-                        )
-
-                    except Exception:
-                        continue
-
-                    if daily_data is None or daily_data.empty:
-                        continue
-
-                    daily_data = daily_data.copy()
-                    daily_data['date'] = pd.to_datetime(daily_data['date']).dt.date
-                    matching_daily = daily_data[daily_data['date'] == filing_date]
-                    id = filing['id']
-
-                    if matching_daily.empty:
-                        continue
-
-                    daily_close = float(matching_daily.iloc[0]['close'])
-                    price_diff_pct = abs(filing_price - daily_close) / daily_close * 100
-                    # print(f"Ticker {ticker} on {filing_date}: filing price {filing_price}, daily close {daily_close}, diff% {price_diff_pct:.2f}%")
-
-                    if price_diff_pct >= 50.0:
-                        filing_date_str = filing_date.strftime('%Y-%m-%d') if hasattr(filing_date, 'strftime') else str(filing_date)
-                        filing_timestamp_str = filing['timestamp'].strftime('%Y-%m-%d %H:%M:%S') if hasattr(filing['timestamp'], 'strftime') else str(filing['timestamp'])
-
-                        anomalies.append({
-                            "type": "filing_price_discrepancy",
-                            "ticker": ticker,
-                            "filing_date": filing_date_str,
-                            "filing_timestamp": filing_timestamp_str,
-                            "filing_price": filing_price,
-                            "daily_close_price": daily_close,
-                            "price_difference_pct": round(price_diff_pct, 2),
-                            "message": f"Filing price differs significantly from daily close by {price_diff_pct:.2f}% for {ticker} on {filing_date_str} with ID {id} (filing: {filing_price:,.2f}, close: {daily_close:,.2f})",
-                            "severity": "flagged"
-                        })
-
-                except (ValueError, TypeError) as e:
-                    print(f"âš ï¸  Error processing filing for {filing.get('symbol', 'unknown')}: {e}")
-                    continue
-
-                except Exception as e:
-                    print(f"âŒ Unexpected error processing filing for {filing.get('symbol', 'unknown')}: {e}")
-                    continue
-            
             # Detect duplicates with composite keys.
             duplicate_data = data.copy()
             duplicate_data['timestamp'] = duplicate_data['timestamp'].astype(str).str[:10]
@@ -2526,6 +1799,7 @@ class IDXFinancialValidator(DataValidator):
 
                 anomalies.append({
                     "type": "duplicate_transaction",
+                    "record_ids": sorted(self._to_json_serializable(i) for i in group['id']),
                     "symbol": symbol_display,
                     "message": f"Duplicate transaction detected for {symbol_display} on {' and '.join(date_id_labels)}: Same transaction_type, holder_name, holding_before, holding_after, and timestamp",
                     "severity": "flagged"
@@ -4436,16 +3710,14 @@ class IDXFinancialValidator(DataValidator):
             "total_functions_checked": total_checked,
             "anomalies_count": len(anomalies),
             "anomalies": anomalies,
-            "status": "error" if any(a.get("severity") == "error" for a in anomalies) else "success"
+            "status": "flagged" if any(from_legacy(a.get("severity")) == FAIL for a in anomalies) else "success"
         }
 
     @staticmethod
     def _prev_business_day(today: pd.Timestamp | datetime) -> pd.Timestamp:
-        """Return previous business day from today (Mon→Fri, Tue–Fri→yesterday)."""
-        if isinstance(today, datetime):
-            today = pd.Timestamp(today)
-        days = 3 if today.weekday() == 0 else 1
-        return today - timedelta(days=days)
+        """Previous IDX trading day (weekends and exchange holidays skipped)."""
+        prev = TradingCalendar.for_market("IDX").previous_trading_day(pd.Timestamp(today).date())
+        return pd.Timestamp(prev)
 
     async def _validate_broker_summary_daily_completeness(self, data: pd.DataFrame) -> Dict[str, Any]:
         """Check previous business day data exists in idx_broker_summary_daily."""

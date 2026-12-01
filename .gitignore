@@ -144,4 +144,7 @@ vite.config.ts.timestamp-*
 *.pyc
 /br
 *.json
+!config/*.json
 *.csv
+/plans/
+/docs/

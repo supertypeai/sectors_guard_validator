@@ -130,8 +130,9 @@ class Settings(BaseSettings):
         self.cors_origins = self.get_cors_origins()
     
     class Config:
-        env_file = ".env"
+        env_file = os.getenv("ENV_FILE", ".env")
         env_file_encoding = "utf-8"
+        extra = "ignore"
 
 # Global settings instance
 settings = Settings()

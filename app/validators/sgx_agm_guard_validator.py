@@ -4,9 +4,8 @@ import re
 from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from ..database.connection import get_supabase_client
-
-FAIL, WARN = "FAIL", "WARN"
+from ..core.severity import FAIL, WARN
+from .group_guard import GroupGuard
 
 MEETING_TYPE = {"AGM", "EGM"}
 PLACE_DESC = {"Onsite", "Hybrid", "Online"}
@@ -16,33 +15,12 @@ SYMBOL_RE = re.compile(r"^[A-Z0-9]{3,4}\.SI$")
 SOURCE_PREFIX = "https://links.sgx.com/1.0.0/corporate-announcements/"
 
 
-class SgxAgmGuardValidator:
-    """Read-only. Runs no writes against Supabase -- select/count only."""
+class SgxAgmGuardValidator(GroupGuard):
+    TABLE_NAME = "sgx_agm_guard"
 
     def __init__(self):
-        self.supabase = get_supabase_client()
-        self.findings: List[Dict[str, Any]] = []
-        self.passes: List[Dict[str, Any]] = []
+        super().__init__()
         self._rows: Optional[List[Dict[str, Any]]] = None
-
-    def _add(self, severity: str, group: str, check: str, message: str):
-        self.findings.append({"severity": severity, "group": group, "check": check, "message": message})
-
-    def _ok(self, group: str, check: str, note: str = ""):
-        self.passes.append({"group": group, "check": check, "note": note})
-
-    def _fetch_all(self, table: str, columns: str = "*") -> List[Dict[str, Any]]:
-        rows: List[Dict[str, Any]] = []
-        offset = 0
-        page_size = 1000
-        while True:
-            resp = self.supabase.table(table).select(columns).range(offset, offset + page_size - 1).execute()
-            page = resp.data or []
-            rows.extend(page)
-            if len(page) < page_size:
-                break
-            offset += page_size
-        return rows
 
     def _agm(self) -> List[Dict[str, Any]]:
         if self._rows is None:
@@ -180,42 +158,3 @@ class SgxAgmGuardValidator:
         "sias": check_sias,
         "freshness": check_freshness,
     }
-
-    async def validate(self, only: Optional[List[str]] = None) -> Dict[str, Any]:
-        selected = only if only else list(self.GROUPS.keys())
-        unknown = [g for g in selected if g not in self.GROUPS]
-        if unknown:
-            return {
-                "table_name": "sgx_agm_guard",
-                "status": "error",
-                "error": f"unknown group(s): {unknown}. Known: {list(self.GROUPS)}",
-                "validation_timestamp": datetime.utcnow().isoformat(),
-            }
-
-        self.findings = []
-        self.passes = []
-        for name in selected:
-            try:
-                self.GROUPS[name](self)
-            except Exception as exc:
-                self._add(FAIL, name, "check crashed", f"{type(exc).__name__}: {exc}")
-
-        anomalies = [
-            {
-                "type": f"{f['group']}.{f['check']}",
-                "message": f["message"],
-                "severity": "flagged" if f["severity"] == FAIL else "info",
-            }
-            for f in self.findings
-        ]
-
-        return {
-            "table_name": "sgx_agm_guard",
-            "validation_timestamp": datetime.utcnow().isoformat(),
-            "groups_checked": selected,
-            "total_rows": len(self.passes) + len(self.findings),
-            "anomalies_count": len(anomalies),
-            "anomalies": anomalies,
-            "status": "flagged" if any(f["severity"] == FAIL for f in self.findings) else "success",
-            "validations_performed": selected,
-        }

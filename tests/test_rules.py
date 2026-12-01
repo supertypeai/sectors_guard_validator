@@ -1,0 +1,177 @@
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from app.guard.core import RunContext
+from app.guard.rules import completeness as comp
+from app.guard.rules import filings, market, sgx, stock_page, text
+from app.guard.rules import financials as fin
+
+def found(check, data, ctx=None):
+    ctx = ctx or RunContext(datetime(2026, 11, 27, 5, tzinfo=timezone.utc))
+    return list(check.find(data, ctx, {n: st.default for n, st in check.settings.items()}))
+
+
+def rule(rules, name):
+    return next(r for r in rules if r.name == name)
+
+
+def row(period="2024", **kw):
+    return {"symbol": "AAAA.JK", "period": period, "currency": None, **{k: None for k in fin.COMBINE}, **kw}
+
+
+def spec(name):
+    specs = {s[0]: s for s in [*fin.core_specs(fin.extreme_change(75.0, 2.0, 2)),
+                               ("empty_latest", fin.empty_latest, fin.FAIL, {}),
+                               ("balance_missing", fin.balance_missing, fin.FAIL, {})]}
+    return specs[name]
+
+
+def fires(name, rows):
+    _, find, _, settings = spec(name)
+    return bool(list(find(rows, {"banks": []}, {n: st.default for n, st in settings.items()})))
+
+
+@pytest.mark.parametrize("name,bad,good", [
+    ("fcf_identity", [row(fcf=100e9, ocf=300e9, capex=-150e9)], [row(fcf=150e9, ocf=300e9, capex=-150e9)]),
+    ("capex_scale", [row(ocf=500e9, capex=1e6)], [row(ocf=500e9, capex=50e9)]),
+    ("negative_revenue", [row(revenue=-1)], [row(revenue=0)]),
+    ("negative_debt", [row(debt=-1)], [row(debt=0)]),
+    ("scale_jump", [row("2023", revenue=1e9), row("2024", revenue=1e12)],
+     [row("2023", revenue=1e9), row("2024", revenue=3e9)]),
+    ("empty_latest", [row("2024-03-31", revenue=1), row("2024-06-30")], [row("2024-06-30", revenue=1, assets=1)]),
+    ("balance_missing", [row("2024-06-30", revenue=1)], [row("2024-06-30", revenue=1, assets=1)]),
+])
+def test_fail_rules_fire_on_bad_rows_and_pass_on_good_rows(name, bad, good):
+    assert fires(name, bad) and not fires(name, good)
+
+
+def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
+    check = rule(fin.SOURCE_RULES, "cross_source_scale")
+
+    def hits(yahoo_ocf, sheets_ocf, currency="IDR"):
+        return found(check, {
+            "yahoo": [{"symbol": "AAAA.JK", "date": "2024-12-31", "net_operating_cash_flow": yahoo_ocf}],
+            "sheets": [{"symbol": "AAAA.JK", "date": "2024-12-31", "currency": currency,
+                        "cash_flow_metrics": {"operating_cash_flow": sheets_ocf}}],
+            "manual": []})
+
+    assert hits(1e12, 1e9) and not hits(1e12, 1.05e12)
+    assert not hits(1e12, 1e9, "USD") and not hits(1.6e13, 1e9)
+
+
+def prices(sym, start, end, skip=()):
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    return [{"symbol": sym, "date": d.isoformat(), "close": 1.0, "volume": 1} for d in days
+            if d.weekday() < 5 and d not in skip]
+
+
+def test_price_gap_fires_on_a_hole_unless_a_recent_suspension_covers_it():
+    hole = {date(2026, 10, 1) + timedelta(days=i) for i in range(11)}
+    data = {"prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30), hole), "universe": [],
+            "suspensions": []}
+    check = rule(market.IDX_RULES, "price_gap")
+    assert found(check, data)
+    assert not found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2026-09-30"}]})
+    assert found(check, {**data, "suspensions": [{"symbol": "AAAA.JK", "suspension_date": "2026-09-02"}]})
+    assert not found(check, {**data, "prices": prices("AAAA.JK", date(2026, 9, 1), date(2026, 10, 30))})
+
+
+def test_sgx_trailing_gap_skips_inactive_or_suspended_listings():
+    data = {"prices": prices("A.SI", date(2026, 9, 1), date(2026, 10, 1)) + prices("B.SI", date(2026, 9, 1),
+                                                                                    date(2026, 10, 30)), "listing": []}
+    check = rule(market.SGX_RULES, "price_gap")
+    assert [h["symbol"] for h in found(check, data)] == ["A.SI"]
+    off = [{"symbol": "A.SI", "is_active": True, "is_suspended": True}]
+    assert not found(check, {**data, "listing": off})
+
+
+def test_close_positive_groups_by_symbol():
+    rows = [{"symbol": "X.SI", "date": d, "close": 0} for d in ("2026-01-02", "2026-01-05")]
+    assert [h["symbol"] for h in found(market.SGX_RULES[0], {"prices": rows})] == ["X.SI"]
+
+
+def test_prior_year_yield_null_waits_for_grace_and_ignores_current_year():
+    check = rule(comp.DIVIDEND_RULES, "prior_year_yield_null")
+    rows = [{"symbol": "A.JK", "date": "2025-06-01", "yield": None}, {"symbol": "B.JK", "date": "2026-02-01",
+                                                                       "yield": None}]
+    at = lambda d: RunContext(datetime(d.year, d.month, d.day, 5, tzinfo=timezone.utc))
+    assert [h["symbol"] for h in found(check, {"dividends": rows}, at(date(2027, 1, 15)))] == ["B.JK"]
+    assert [h["symbol"] for h in found(check, {"dividends": rows}, at(date(2026, 1, 15)))] == ["A.JK"]
+    assert not found(check, {"dividends": rows}, at(date(2026, 1, 5)))
+
+
+def test_monthly_load_due_and_shrink_ignore_periods_after_the_expected_one():
+    due, shrink = comp.LOAD_RULES[:2]
+    rows = lambda month, n: [{"symbol": f"S{i}", "date": f"2026-{month:02d}-28"} for i in range(n)]
+    assert found(due, {"rows": rows(9, 10)}) and not found(due, {"rows": rows(9, 10) + rows(10, 10)})
+    assert found(shrink, {"rows": rows(9, 10) + rows(10, 5)})
+    assert not found(shrink, {"rows": rows(9, 10) + rows(10, 10) + rows(11, 1)})
+
+
+def test_position_vocab_flags_non_standard_titles():
+    check = rule(text.RULES, "position_vocab")
+    ok = {"symbol": "A.JK", "directors": [{"position": "Director"}], "commissioners": []}
+    assert not found(check, {"profiles": [ok]})
+    assert found(check, {"profiles": [{**ok, "directors": [{"position": "Direktur"}]}]})
+
+
+def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
+    check = filings.RULES[0]
+    px = [{"symbol": "A.JK", "date": "2026-11-20", "low": 95, "high": 105, "close": 100}]
+    f = lambda price, ts="2026-11-19T20:00:00+00:00": {"filings": [{"id": 1, "symbol": ["A.JK"], "timestamp": ts,
+                                                                     "price": price}], "prices": px}
+    assert not found(check, f(100))
+    assert found(check, f(24e9))
+    assert found(check, f(100, "2026-11-19T10:00:00+00:00"))
+    assert not found(check, f(100, "2026-11-21T10:00:00+00:00"))
+    assert not found(check, f(100, "2026-11-24T10:00:00+00:00"))
+    px[0].update(close=None, low=None, high=None)
+    assert not found(check, f(100))
+
+
+REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price": 1000, "dividend_ttm": 50,
+          "yield_ttm": 0.05, "historical_valuation": [{"year": 2025, "enterprise_to_ebitda": 5, "pe_peer_avg": 10,
+                                                       "pb_peer_avg": 1}]}
+
+
+@pytest.mark.parametrize("name,data,bad", [
+    ("quarterly_behind", {"metrics": [{"symbol": "A.JK", "financials_latest_date": "2026-06-30"}],
+                          "quarters": [{"symbol": "A.JK", "date": "2026-06-30"}]},
+     {"quarters": [{"symbol": "A.JK", "date": "2026-09-30"}]}),
+    ("report_close_behind", {"report": [REPORT], "daily": [{"symbol": "A.JK", "date": "2026-11-26"}]},
+     {"daily": [{"symbol": "A.JK", "date": "2026-11-27"}]}),
+    ("ev_ebitda_zero", {"report": [REPORT]},
+     {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "enterprise_to_ebitda": 0}]}]}),
+    ("non_finite", {"report": [REPORT], "metrics": [{"symbol": "A.JK", "der_mrq": 1.0}]},
+     {"metrics": [{"symbol": "A.JK", "der_mrq": float("inf")}, {"symbol": "B.JK", "dar_mrq": "NaN"}]}),
+    ("dividend_ttm_sum", {"report": [REPORT], "dividends": [{"symbol": "A.JK", "date": "2026-05-01", "dividend": 50}]},
+     {"dividends": [{"symbol": "A.JK", "date": "2025-05-01", "dividend": 50}]}),
+    ("yield_ttm_basis", {"report": [REPORT]}, {"report": [{**REPORT, "yield_ttm": 0.5}]}),
+    ("negative_peer_median", {"report": [REPORT]},
+     {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "pe_peer_avg": -3}]}]}),
+])
+def test_stock_page_fail_rules(name, data, bad):
+    check = rule(stock_page.RULES, name)
+    assert not found(check, data) and found(check, {**data, **bad})
+
+
+SGX_REPORT = {"symbol": "A.SI", "close": {"2026-11-25": 1.0, "2026-11-26": 1.0}, "beta": 0.8,
+              "beta_as_of": "2026-11-26", "dividend_ttm": 0.1, "pe": 12.0}
+
+
+@pytest.mark.parametrize("rules,name,data,bad", [
+    (sgx.REPORT_RULES, "beta_source", {"report": [SGX_REPORT], "beta": [{"symbol": "A.SI", "beta_adj": 0.8}]},
+     {"beta": [{"symbol": "A.SI", "beta_adj": None}]}),
+    (sgx.REPORT_RULES, "beta_stale", {"report": [SGX_REPORT]}, {"report": [{**SGX_REPORT, "beta_as_of": "2026-11-24"}]}),
+    (sgx.REPORT_RULES, "non_finite", {"report": [SGX_REPORT]}, {"report": [{**SGX_REPORT, "pe": "NaN"}]}),
+    (sgx.DIVIDEND_RULES, "dividend_ttm_sum", {"report": [SGX_REPORT], "dividends": [
+        {"symbol": "A.SI", "date": "2026-05-01", "dividend": 0.1}, {"symbol": "A.SI", "date": "2026-11-27", "dividend": 1}]},
+     {"dividends": [{"symbol": "A.SI", "date": "2026-05-01", "dividend": 0.1},
+                    {"symbol": "A.SI", "date": "2026-08-01", "dividend": 0.1}]}),
+    (sgx.LOAD_RULES, "age:index_daily_data:STI", {"rows": [{"date": "2026-11-25"}]}, {"rows": [{"date": "2026-11-20"}]}),
+    (sgx.LOAD_RULES, "age:sgx_news", {"rows": [{"timestamp": "2026-11-26T10:00:00"}]}, {"rows": []}),
+])
+def test_sgx_fail_rules(rules, name, data, bad):
+    check = rule(rules, name)
+    assert not found(check, data) and found(check, {**data, **bad})

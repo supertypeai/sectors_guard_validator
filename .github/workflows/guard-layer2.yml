@@ -1,0 +1,131 @@
+name: Guard Layer 2
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 22 * * *'
+
+concurrency:
+  group: guard-layer2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  LAYER2_MODEL: ${{ vars.LAYER2_MODEL || 'claude-sonnet-5-5' }}
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.export.outputs.ready }}
+      sha256: ${{ steps.export.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - id: export
+        name: Export findings
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python -m app.guard layer2-export --out layer2/input.json
+          if [ -f layer2/input.json ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "sha256=$(sha256sum layer2/input.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.export.outputs.ready == 'true'
+        with:
+          name: layer2-input
+          path: layer2/input.json
+          retention-days: 3
+
+  review:
+    needs: export
+    if: needs.export.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: app/guard/layer2_prompt.md
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: layer2-input
+          path: layer2
+      - name: Review
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Follow app/guard/layer2_prompt.md. The input is layer2/input.json. Write layer2/notes.json.
+          claude_args: |
+            --model ${{ env.LAYER2_MODEL }}
+            --allowedTools "Read(app/guard/layer2_prompt.md),Read(layer2/input.json),Edit(layer2/notes.json)"
+            --disallowedTools "Bash,NotebookEdit,Task,WebFetch,WebSearch"
+            --max-turns 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: layer2-notes
+          path: layer2/notes.json
+          retention-days: 3
+
+  ingest:
+    needs: [export, review]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: layer2-*
+          path: layer2
+          merge-multiple: true
+      - name: Verify input
+        run: echo "${{ needs.export.outputs.sha256 }}  layer2/input.json" | sha256sum -c -
+      - name: Store notes
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: python -m app.guard layer2-ingest --input layer2/input.json --notes layer2/notes.json --model "$LAYER2_MODEL"
+
+  record-failure:
+    needs: [export, review, ingest]
+    if: failure() || cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: python -m app.guard layer2-fail --reason "Layer 2 job failed (run ${{ github.run_id }})"

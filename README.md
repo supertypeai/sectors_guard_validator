@@ -54,6 +54,20 @@ Dashboard API (prefix `/api/dashboard`)
 - GET `/stats` → high-level stats
 - GET `/charts/validation-trends` → series for charts
 
+## MCP server
+`POST /mcp` speaks the Model Context Protocol (streamable HTTP, JSON responses, no sessions), behind the same bearer token as the API. Connect Claude Code with:
+
+```bash
+claude mcp add --transport http sectors-guard https://sectors-guard-validator.fly.dev/mcp \
+  --header "Authorization: Bearer $BACKEND_API_TOKEN"
+```
+
+Read tools: `whats_changed` (pass back `next_since` to continue where the last session stopped), `inbox` (reported issues: new, in progress, snoozed, done, with reporter and comments), `triage_queue`, `guard_overview`, `list_finding_groups`, `list_findings`, `get_finding` (notes, history, comments, related findings), `target_health`, `list_checks`, `query_source` (read-only rows from the tables the checks read, max 200), `list_runs`, `get_run`, `list_exceptions`, `preview_exception`, `list_activity`.
+
+Write tools: `update_findings`, `update_findings_matching` (preview first, then confirm with `expected_count`), `undo_action`, `add_comment`, `report_issue`, `add_exception`, `delete_exception`, `change_setting`, `label_note`. Each takes `actor` and is logged in Activity with `detail.via = "mcp"`. Running checks is not exposed.
+
+Prompts (slash commands in Claude Code): `daily_triage`, `work_inbox`, `investigate_finding`, `review_target`, `tune_noisy_checks`, `handoff`. The app's Claude page (`/claude`) has the connect command, tool list and recent agent activity.
+
 ## Local development
 1) Create and populate `.env` with the variables above.
 2) Install deps:

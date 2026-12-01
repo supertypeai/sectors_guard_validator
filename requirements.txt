@@ -5,7 +5,6 @@ gunicorn==21.2.0
 
 # Database and ORM
 supabase==2.0.3
-sqlalchemy==2.0.43
 psycopg2-binary
 
 # Data manipulation and validation
@@ -39,6 +38,7 @@ schedule==1.2.0
 pytest==7.4.3
 pytest-asyncio==0.21.1
 httpx==0.24.1
+croniter==2.0.5
 
 # CORS middleware
 python-multipart==0.0.6

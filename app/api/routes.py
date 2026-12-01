@@ -3,14 +3,16 @@ API routes for validation and dashboard endpoints
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from typing import List, Dict, Any, Optional
+from fastapi.responses import JSONResponse
+from typing import List, Dict, Any, Optional, Tuple
 import time
-import json
 import os
 import asyncio
 import httpx
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+from ..core.persist import store_all
+from ..guard.core import parse_ts
 from ..database.connection import get_supabase_client
 from ..validators.idx_financial_validator import IDXFinancialValidator
 from ..validators.sgx_reit_guard_validator import SgxReitGuardValidator
@@ -22,11 +24,13 @@ from app.auth import verify_bearer_token
 # Whole-table guards: not a single table, so the generic validate_table cannot run them
 GUARD_VALIDATORS = {
     "sgx_reit_guard": SgxReitGuardValidator,
+    "sgx_agm_guard": SgxAgmGuardValidator,
     "sgx_periodic_guard": SgxPeriodicGuardValidator,
 }
 
 # TEMP: results still stored and shown in the UI, only the email is skipped
 NO_EMAIL_TABLES = {"sgx_filings"}
+MOVED_TO_GUARD = {"idx_combine_financials_annual", "idx_combine_financials_quarterly", "idx_dividend"}
 
 # In-memory cache for GitHub Actions responses to avoid rate limiting
 _LOCAL_CACHE = {}
@@ -34,25 +38,53 @@ _LOCAL_CACHE = {}
 validation_router = APIRouter()
 dashboard_router = APIRouter()
 
+HEARTBEAT_HOURS = float(os.getenv("GUARD_HEARTBEAT_HOURS", "26"))
+_HEARTBEAT_CACHE: Dict[str, Any] = {}
+
+
+def _heartbeat_payload() -> Tuple[Dict[str, Any], int]:
+    try:
+        rows = (get_supabase_client().table("guard_run").select("finished_at")
+                .not_.is_("finished_at", "null").neq("target", "layer2")
+                .order("finished_at", desc=True).limit(1).execute().data)
+    except Exception:
+        return {"ok": False, "reason": "db_unreachable"}, 503
+    if not rows:
+        return {"ok": False, "reason": "no_runs"}, 503
+    age_h = (datetime.now(timezone.utc) - parse_ts(rows[0]["finished_at"])).total_seconds() / 3600
+    ok = age_h <= HEARTBEAT_HOURS
+    return {"ok": ok, "age_hours": round(age_h, 1)}, 200 if ok else 503
+
+
+@validation_router.get("/heartbeat")
+def heartbeat():
+    now = time.monotonic()
+    if not _HEARTBEAT_CACHE or now - _HEARTBEAT_CACHE["at"] >= 60:
+        _HEARTBEAT_CACHE.update(at=now, value=_heartbeat_payload())
+    body, code = _HEARTBEAT_CACHE["value"]
+    return JSONResponse(body, status_code=code)
+
+
+async def _store_and_alert(name: str, result: Dict[str, Any], email_as: Optional[str] = None, **overrides) -> None:
+    row = {**result, **overrides, "table_name": name}
+    try:
+        await asyncio.to_thread(store_all, get_supabase_client(), row)
+    except Exception as db_error:
+        print(f"⚠️  [API] Failed to store {name} results: {db_error}")
+    if result.get("anomalies_count", 0) > 0:
+        try:
+            await EmailHelper().notify_validation_complete(email_as or name, result, send_email=True)
+        except Exception as email_error:
+            print(f"⚠️  [API] Failed to send email for {name}: {email_error}")
+
+
 @validation_router.get("/tables")
-async def get_tables():
+async def get_tables(_: None = Depends(verify_bearer_token)):
     """Get list of available tables for validation"""
     try:
         supabase = get_supabase_client()
         # IDX financial tables for validation
         all_tables = [
-            {
-                "name": "idx_combine_financials_annual", 
-                "description": "Annual financial data - Revenue, earnings, assets validation",
-                "validation_type": "Financial Performance (Annual)",
-                "rules": "Change >50% vs average change per year"
-            },
-            {
-                "name": "idx_combine_financials_quarterly", 
-                "description": "Quarterly financial data - Revenue, earnings, assets validation", 
-                "validation_type": "Financial Performance (Quarterly)",
-                "rules": "Change >50% vs average change per quarter"
-            },
             {
                 "name": "idx_financial_sheets_annual",
                 "description": "Annual financial sheets - Accounting identity validation",
@@ -82,12 +114,6 @@ async def get_tables():
                 "description": "Daily stock data completeness vs active symbols (yesterday, weekdays only)",
                 "validation_type": "Daily Data (Completeness)",
                 "rules": "Per-date coverage equals active symbols; close, volume, and market_cap are all non-null"
-            },
-            {
-                "name": "idx_dividend", 
-                "description": "Dividend data - Yield analysis and changes",
-                "validation_type": "Dividend Yield Analysis",
-                "rules": "Average yield ≥30% or yield change ≥10% per year; dividend_original must be ≥ 1 rupiah"
             },
             {
                 "name": "idx_upcoming_dividend",
@@ -219,32 +245,9 @@ async def run_rpc_validation(_: None = Depends(verify_bearer_token)):
         
         print(f"✅ [API] RPC validation completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
         
-        # Store results in database
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "rpc_functions",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_functions_checked", 16),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": ["rpc_function_validation"]
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] RPC validation results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store RPC validation results: {db_error}")
-        
-        # Send email if anomalies detected
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("rpc_functions", result, send_email=True)
-                print("📧 [API] Email notification sent for RPC anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-        
+        await _store_and_alert("rpc_functions", result,
+                               total_rows=result.get("total_functions_checked", 16),
+                               validations_performed=["rpc_function_validation"])
         return result
         
     except Exception as e:
@@ -262,32 +265,9 @@ async def run_single_rpc_validation(function_name: str, _: None = Depends(verify
         
         print(f"✅ [API] RPC '{function_name}' validation completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
         
-        # Store results in database
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"rpc_{function_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_functions_checked", 1),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": [f"rpc_{function_name}_validation"]
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] RPC '{function_name}' validation results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store RPC validation results: {db_error}")
-        
-        # Send email if anomalies detected
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("rpc_functions", result, send_email=True)
-                print("📧 [API] Email notification sent for RPC anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-        
+        await _store_and_alert(f"rpc_{function_name}", result, email_as="rpc_functions",
+                               total_rows=result.get("total_functions_checked", 1),
+                               validations_performed=[f"rpc_{function_name}_validation"])
         return result
         
     except Exception as e:
@@ -296,205 +276,43 @@ async def run_single_rpc_validation(function_name: str, _: None = Depends(verify
 
 @validation_router.post("/run/sgx-reit-guard")
 async def run_sgx_reit_guard(_: None = Depends(verify_bearer_token)):
-    """Run all whole-database invariant checks against prod sgx_reit_* tables"""
-    try:
-        print("🔍 [API] Running SGX REIT guard (all groups)")
-
-        validator = SgxReitGuardValidator()
-        result = await validator.validate()
-
-        print(f"✅ [API] SGX REIT guard completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "sgx_reit_guard",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] SGX REIT guard results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX REIT guard results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_reit_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX REIT guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX REIT guard: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_reit_guard")
 
 
 @validation_router.post("/run/sgx-reit-guard/{group_name}")
 async def run_single_sgx_reit_guard_group(group_name: str, _: None = Depends(verify_bearer_token)):
     """Run a single check group of the SGX REIT guard (e.g. scale, enums, sums, keys, nulls, tallies, coverage, segments)"""
-    try:
-        print(f"🔍 [API] Running SGX REIT guard group: {group_name}")
+    return await _guard_route("sgx_reit_guard", group_name)
 
-        validator = SgxReitGuardValidator()
-        result = await validator.validate(only=[group_name])
 
-        print(f"✅ [API] SGX REIT guard group '{group_name}' completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"sgx_reit_guard_{group_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] SGX REIT guard group '{group_name}' results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX REIT guard group results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_reit_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX REIT guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX REIT guard group '{group_name}': {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-async def run_guard(guard_name: str) -> Dict[str, Any]:
-    """Run a whole-table guard, store the result and email on anomalies"""
-    print(f"🔍 [API] Running {guard_name}")
-
+async def run_guard(guard_name: str, group: Optional[str] = None) -> Dict[str, Any]:
+    """Run a whole-table guard (or one of its groups), store the result and email on anomalies"""
     validator = GUARD_VALIDATORS[guard_name]()
-    result = await validator.validate()
-
-    print(f"✅ [API] {guard_name} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-    try:
-        supabase = get_supabase_client()
-        storage_result = {
-            "table_name": guard_name,
-            "validation_timestamp": result.get("validation_timestamp"),
-            "status": result.get("status"),
-            "anomalies_count": result.get("anomalies_count", 0),
-            "total_rows": result.get("total_rows", 0),
-            "anomalies": json.dumps(result.get("anomalies", [])),
-            "validations_performed": result.get("validations_performed", [])
-        }
-        supabase.table("validation_results").insert(storage_result).execute()
-        print(f"💾 [API] {guard_name} results stored in database")
-    except Exception as db_error:
-        print(f"⚠️  [API] Failed to store {guard_name} results: {db_error}")
-
-    if result.get("anomalies_count", 0) > 0:
-        try:
-            email_helper = EmailHelper()
-            await email_helper.notify_validation_complete(guard_name, result, send_email=True)
-            print(f"📧 [API] Email notification sent for {guard_name} anomalies")
-        except Exception as email_error:
-            print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
+    result = await (validator.validate(only=[group]) if group else validator.validate())
+    print(f"✅ [API] {guard_name} {group or ''} completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
+    await _store_and_alert(f"{guard_name}_{group}" if group else guard_name, result, email_as=guard_name,
+                           full_scan=group is None)
     return result
+
+
+async def _guard_route(guard_name: str, group: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        return await run_guard(guard_name, group)
+    except Exception as e:
+        print(f"❌ [API] Error running {guard_name} {group or ''}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @validation_router.post("/run/sgx-agm-guard")
 async def run_sgx_agm_guard(_: None = Depends(verify_bearer_token)):
     """Run all whole-table invariant checks against prod sgx_agm"""
-    try:
-        print("🔍 [API] Running SGX AGM guard (all groups)")
-
-        validator = SgxAgmGuardValidator()
-        result = await validator.validate()
-
-        print(f"✅ [API] SGX AGM guard completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": "sgx_agm_guard",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print("💾 [API] SGX AGM guard results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX AGM guard results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_agm_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX AGM guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX AGM guard: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_agm_guard")
 
 
 @validation_router.post("/run/sgx-agm-guard/{group_name}")
 async def run_single_sgx_agm_guard_group(group_name: str, _: None = Depends(verify_bearer_token)):
     """Run a single check group of the SGX AGM guard (e.g. enums, format, consistency, sias, freshness)"""
-    try:
-        print(f"🔍 [API] Running SGX AGM guard group: {group_name}")
-
-        validator = SgxAgmGuardValidator()
-        result = await validator.validate(only=[group_name])
-
-        print(f"✅ [API] SGX AGM guard group '{group_name}' completed - Status: {result.get('status')}, Anomalies: {result.get('anomalies_count', 0)}")
-
-        try:
-            supabase = get_supabase_client()
-            storage_result = {
-                "table_name": f"sgx_agm_guard_{group_name}",
-                "validation_timestamp": result.get("validation_timestamp"),
-                "status": result.get("status"),
-                "anomalies_count": result.get("anomalies_count", 0),
-                "total_rows": result.get("total_rows", 0),
-                "anomalies": json.dumps(result.get("anomalies", [])),
-                "validations_performed": result.get("validations_performed", [])
-            }
-            supabase.table("validation_results").insert(storage_result).execute()
-            print(f"💾 [API] SGX AGM guard group '{group_name}' results stored in database")
-        except Exception as db_error:
-            print(f"⚠️  [API] Failed to store SGX AGM guard group results: {db_error}")
-
-        if result.get("anomalies_count", 0) > 0:
-            try:
-                email_helper = EmailHelper()
-                await email_helper.notify_validation_complete("sgx_agm_guard", result, send_email=True)
-                print("📧 [API] Email notification sent for SGX AGM guard anomalies")
-            except Exception as email_error:
-                print(f"⚠️  [API] Failed to send email notification: {email_error}")
-
-        return result
-
-    except Exception as e:
-        print(f"❌ [API] Error running SGX AGM guard group '{group_name}': {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return await _guard_route("sgx_agm_guard", group_name)
 
 @validation_router.post("/run/{table_name}")
 async def run_validation(
@@ -504,6 +322,8 @@ async def run_validation(
     _: None = Depends(verify_bearer_token)
 ):
     """Run validation for a specific table with optional date filter"""
+    if table_name in MOVED_TO_GUARD:
+        raise HTTPException(status_code=404, detail=f"{table_name} is checked by the guard (/api/guard)")
     try:
         print(f"🔍 [API] Running validation for table: {table_name}")
         print(f"📅 [API] Date filter - Start: {start_date}, End: {end_date}")
@@ -927,8 +747,7 @@ async def get_dashboard_stats():
         
         # Get total tables count
         all_tables = [
-            "idx_combine_financials_annual", "idx_combine_financials_quarterly", 
-            "idx_daily_data", "idx_daily_data_completeness", "idx_dividend", "idx_all_time_price", 
+            "idx_daily_data", "idx_daily_data_completeness", "idx_all_time_price",
             "idx_filings", "idx_stock_split", "idx_agm", "idx_news", "sgx_company_report", "sgx_manual_input", 
             "idx_company_profile", "idx_sector_reports",
             "idx_financial_sheets_annual", "idx_financial_sheets_quarterly", "sgx_filings", "rpc_functions",
@@ -1020,7 +839,7 @@ async def get_validation_trends():
         return trends
 
 @validation_router.get("/config/{table_name}")
-async def get_table_validation_config(table_name: str):
+async def get_table_validation_config(table_name: str, _: None = Depends(verify_bearer_token)):
     """Get validation configuration for a specific table"""
     try:
         supabase = get_supabase_client()
@@ -1028,8 +847,8 @@ async def get_table_validation_config(table_name: str):
         # First try to read saved config from validation_configs table
         try:
             resp = supabase.table("validation_configs").select("*").eq("table_name", table_name).limit(1).execute()
-            if resp.data and len(resp.data) > 0:
-                cfg = resp.data[0]
+            cfg = (resp.data or [{}])[0]
+            if cfg.get("config_data") or cfg.get("validation_types"):
                 # Normalize shape for frontend: include config_data as validation_rules for consistency
                 validation_rules = cfg.get("config_data") or cfg.get("validation_rules") or {}
                 return {
@@ -1046,28 +865,6 @@ async def get_table_validation_config(table_name: str):
 
         # IDX table configurations (defaults)
         idx_configs = {
-            "idx_combine_financials_annual": {
-                "table_name": table_name,
-                "validation_type": "Financial Performance (Annual)",
-                "description": "Annual financial data validation",
-                "rules": {
-                    "extreme_change_threshold": 50,
-                    "metrics": ["revenue", "earnings", "total_assets", "total_equity", "operating_pnl"],
-                    "comparison_method": "year_over_year_percentage",
-                    "alert_condition": "absolute change >50% considering average trends"
-                }
-            },
-            "idx_combine_financials_quarterly": {
-                "table_name": table_name,
-                "validation_type": "Financial Performance (Quarterly)",
-                "description": "Quarterly financial data validation",
-                "rules": {
-                    "extreme_change_threshold": 50,
-                    "metrics": ["total_revenue", "earnings", "total_assets", "total_equity", "operating_pnl"],
-                    "comparison_method": "quarter_over_quarter_percentage",
-                    "alert_condition": "absolute change >50% considering average trends"
-                }
-            },
             "idx_financial_sheets_annual": {
                 "table_name": table_name,
                 "validation_type": "Financial Sheets (Annual)",
@@ -1133,18 +930,6 @@ async def get_table_validation_config(table_name: str):
                     "time_window": "last_7_days",
                     "metrics": ["close"],
                     "alert_condition": "close price change >35% in last 7 days"
-                }
-            },
-            "idx_dividend": {
-                "table_name": table_name,
-                "validation_type": "Dividend Yield Analysis",
-                "description": "Dividend yield and change validation",
-                "rules": {
-                    "high_yield_threshold": 30,
-                    "yield_change_threshold": 10,
-                    "min_dividend_original": 1,
-                    "metrics": ["yield", "dividend", "dividend_original"],
-                    "alert_condition": "average yield ≥30% or yield change ≥10% per year; dividend_original ≥ 1 rupiah"
                 }
             },
             "idx_upcoming_dividend": {
@@ -1264,11 +1049,9 @@ async def get_table_validation_config(table_name: str):
 
 
 @validation_router.post("/config/{table_name}")
-async def save_table_validation_config(table_name: str, payload: Dict[str, Any]):
+async def save_table_validation_config(table_name: str, payload: Dict[str, Any], _: None = Depends(verify_bearer_token)):
     """Save or update validation configuration for a specific table"""
     try:
-        _ = verify_bearer_token  # satisfy linters if unused in annotations
-        _  # no-op
         supabase = get_supabase_client()
         print(f"💾 [API] Saving validation config for {table_name}")
         # Normalize incoming payload
@@ -1345,8 +1128,7 @@ async def get_table_status():
         
         # Get latest validation results for each IDX table
         all_tables = [
-            "idx_combine_financials_annual", "idx_combine_financials_quarterly", 
-            "idx_daily_data", "idx_daily_data_completeness", "idx_dividend", "idx_upcoming_dividend", "idx_all_time_price", 
+            "idx_daily_data", "idx_daily_data_completeness", "idx_upcoming_dividend", "idx_all_time_price",
             "idx_filings", "idx_stock_split", "idx_agm"
         ]
         
