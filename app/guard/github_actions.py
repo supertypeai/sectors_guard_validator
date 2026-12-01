@@ -160,6 +160,12 @@ def problems(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) 
     return out
 
 
+def next_run(w: dict, now: datetime) -> str | None:
+    if w.get("state") != "active" or not w.get("crons"):
+        return None
+    return iso_z(min(croniter(c, now).get_next(datetime) for c in w["crons"]))
+
+
 def key(w: dict) -> str:
     return f"{w['owner']}/{w['repo']}/{w['file']}"
 
