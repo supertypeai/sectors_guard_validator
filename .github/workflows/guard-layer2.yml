@@ -76,7 +76,7 @@ jobs:
           claude_args: |
             --model ${{ env.LAYER2_MODEL }}
             --allowedTools "Read(app/guard/layer2_prompt.md),Read(layer2/input.json),Edit(layer2/notes.json)"
-            --disallowedTools "Bash,Edit,MultiEdit,NotebookEdit,Task,WebFetch,WebSearch"
+            --disallowedTools "Bash,NotebookEdit,Task,WebFetch,WebSearch"
             --max-turns 30
       - uses: actions/upload-artifact@v4
         with:
