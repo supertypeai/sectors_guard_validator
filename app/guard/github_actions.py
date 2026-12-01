@@ -82,21 +82,26 @@ class GitHub:
             page += 1
 
         def flows(repo):
-            name, out = repo["name"], []
-            for w in (self.get(f"/repos/{owner}/{name}/actions/workflows", per_page=100) or {}).get("workflows", []):
-                if not w["path"].startswith(".github/workflows/"):
-                    continue
-                text = ""
-                if w["state"] == "active":
-                    body = self.get(f"/repos/{owner}/{name}/contents/{w['path']}", ref=repo["default_branch"])
-                    text = base64.b64decode(body["content"]).decode("utf-8", "replace") if body else ""
-                out.append({"owner": owner, "repo": name, "file": w["path"].rsplit("/", 1)[1], "id": w["id"],
-                            "state": w["state"], "branch": repo["default_branch"], "created_at": w["created_at"],
-                            "crons": crons(text)})
-            return out
+            found = (self.get(f"/repos/{owner}/{repo['name']}/actions/workflows", per_page=100) or {})
+            return [self.flow(owner, repo, w) for w in found.get("workflows", [])
+                    if w["path"].startswith(".github/workflows/")]
 
         with ThreadPoolExecutor(WORKERS) as pool:
             return [w for ws in pool.map(flows, repos) for w in ws]
+
+    def flow(self, owner: str, repo: dict, w: dict) -> dict:
+        text, state = "", "archived" if repo.get("archived") else w["state"]
+        if state == "active":
+            body = self.get(f"/repos/{owner}/{repo['name']}/contents/{w['path']}", ref=repo["default_branch"])
+            text = base64.b64decode(body["content"]).decode("utf-8", "replace") if body else ""
+        return {"owner": owner, "repo": repo["name"], "file": w["path"].rsplit("/", 1)[1], "id": w["id"],
+                "state": state, "branch": repo["default_branch"], "created_at": w["created_at"],
+                "crons": crons(text)}
+
+    def lookup(self, w: dict) -> dict | None:
+        repo = self.get(f"/repos/{w['owner']}/{w['repo']}")
+        found = repo and self.get(f"/repos/{w['owner']}/{w['repo']}/actions/workflows/{w['file']}")
+        return {**self.flow(w["owner"], repo, found), "origin": "both"} if found else None
 
     def runs(self, w: dict, n: int) -> list[dict] | None:
         body = self.get(f"/repos/{w['owner']}/{w['repo']}/actions/workflows/{w['id']}/runs",
@@ -185,7 +190,8 @@ def _brief(run: dict | None) -> dict | None:
 
 def refresh(now: datetime, s: dict) -> dict:
     with REFRESHING, GitHub(token()) as gh:
-        flows = monitored(discovered(gh, now), sheet_rows("workflows"))
+        flows = [(w["origin"] == "sheet" and gh.lookup(w)) or w
+                 for w in monitored(discovered(gh, now), sheet_rows("workflows"))]
         with ThreadPoolExecutor(WORKERS) as pool:
             runs = list(pool.map(lambda w: gh.runs(w, s["lookback_runs"]) if w["state"] == "active" else [], flows))
         logger.info("github_actions: %s workflows, %s API calls", len(flows), gh.calls)

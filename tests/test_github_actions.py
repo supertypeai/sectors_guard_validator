@@ -1,8 +1,9 @@
+import base64
 from datetime import datetime, timedelta, timezone
 
 from app.core.fingerprint import to_finding
 from app.guard.core import RunContext
-from app.guard.github_actions import GitHubActions, assess, crons, ingestion, monitored, next_run
+from app.guard.github_actions import GitHub, GitHubActions, assess, crons, ingestion, monitored, next_run
 
 NOW = datetime(2026, 12, 1, 12, tzinfo=timezone.utc)
 GRACE = timedelta(hours=2)
@@ -41,6 +42,31 @@ def test_one_finding_per_workflow_and_sheet_rows_missing_from_the_org():
     failed = {"id": "o/r/daily.yml", "message": assess(FLOW, [_run("2026-12-01T01:02:00Z", "failure")], NOW, GRACE)}
     missed = {"id": "o/r/daily.yml", "message": assess(FLOW, [_run("2026-11-30T01:01:00Z")], NOW, GRACE)}
     assert to_finding("github_actions", failed)["fingerprint"] == to_finding("github_actions", missed)["fingerprint"]
+
+
+class FakeGitHub(GitHub):
+    def __init__(self, responses: dict):
+        self.responses, self.calls = responses, 0
+
+    def get(self, path, **params):
+        return self.responses.get(path)
+
+
+def test_sheet_row_missing_from_the_cache_is_looked_up_directly():
+    sheet = {"owner": "o", "repo": "r", "file": "new.yml", "state": None, "origin": "sheet", "crons": []}
+    gh = FakeGitHub({
+        "/repos/o/r": {"name": "r", "default_branch": "main"},
+        "/repos/o/r/actions/workflows/new.yml": {"id": 7, "path": ".github/workflows/new.yml", "state": "active",
+                                                 "created_at": "2026-01-01T00:00:00Z"},
+        "/repos/o/r/contents/.github/workflows/new.yml": {"content": base64.b64encode(b"- cron: '0 1 * * *'").decode()},
+    })
+    found = gh.lookup(sheet)
+    assert (found["id"], found["state"], found["origin"], found["crons"]) == (7, "active", "both", ["0 1 * * *"])
+    assert assess(found, [_run("2026-12-01T01:02:00Z")], NOW, GRACE) is None
+    archived = FakeGitHub({**gh.responses, "/repos/o/r": {"name": "r", "default_branch": "main", "archived": True}})
+    assert "workflow is archived" in assess(archived.lookup(sheet), [], NOW, GRACE)
+    assert FakeGitHub({"/repos/o/r": {"name": "r", "default_branch": "main"}}).lookup(sheet) is None
+    assert FakeGitHub({}).lookup(sheet) is None
 
 
 def test_ingestion_is_sheet_rows_or_scheduled_data_repos():
