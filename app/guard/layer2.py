@@ -17,10 +17,11 @@ from .registry import TARGETS
 logger = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("layer2_prompt.md")
 TARGET = "layer2"
-CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, RENOTE_DAYS = 40, 8, 3, 20, 7
+CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, RENOTE_DAYS, FETCH, EXAMPLES = 40, 8, 3, 20, 7, 500, 5
 ACTOR = "claude"
 LABELS = ("real_error", "expected", "needs_person")
 COLS = "fingerprint,target,check_name,key,period,severity,state,message,first_seen"
+RULE_TARGETS = sorted(t.name for t in TARGETS.values() if any(c.loads for c in t.checks))
 
 
 def _sha(text: str, n: int) -> str:
@@ -41,10 +42,14 @@ def _upper(period) -> str | None:
     return f"{p}-12-31" if len(p) == 4 and p.isdigit() else (p[:10] if len(p) >= 10 else None)
 
 
+def _symbol(f: dict):
+    sym = (f.get("key") or {}).get("symbol")
+    return sym[0] if isinstance(sym, list) and sym else sym
+
+
 def _evidence(db, f: dict) -> list:
     try:
-        rule, sym = _rule(f["target"], f["check_name"]), (f.get("key") or {}).get("symbol")
-        sym = sym[0] if isinstance(sym, list) and sym else sym
+        rule, sym = _rule(f["target"], f["check_name"]), _symbol(f)
         if rule is None or not isinstance(sym, str):
             return []
         spec = next(iter(rule.loads.values()))
@@ -59,24 +64,52 @@ def _evidence(db, f: dict) -> list:
         return []
 
 
+def _group(f: dict) -> tuple:
+    if _rule(f["target"], f["check_name"]) and isinstance(_symbol(f), str):
+        return (f["fingerprint"],)
+    pattern = str(f.get("message") or "")
+    values = {str(x) for v in (f.get("key") or {}).values() for x in (v if isinstance(v, list) else [v]) if x}
+    for v in sorted((v for v in values if len(v) > 1), key=len, reverse=True):
+        pattern = pattern.replace(v, "{}")
+    return f["target"], f["check_name"], f.get("severity"), f.get("period"), pattern
+
+
+def _entries(db, rows: list) -> list:
+    groups: dict = {}
+    for f in rows:
+        groups.setdefault(_group(f), []).append(f)
+    with_evidence, rest = [], []
+    for members in groups.values():
+        evidence = _evidence(db, members[0]) if len(with_evidence) < CAP else []
+        entry = {**members[0], "evidence": evidence, "fingerprints": [m["fingerprint"] for m in members]}
+        if len(members) > 1:
+            entry |= {"count": len(members), "examples": [m.get("key") for m in members[:EXAMPLES]]}
+        (with_evidence if evidence else rest).append(entry)
+    return (with_evidence + rest)[:CAP]
+
+
 def recently_passed(db, now: datetime) -> bool:
     rows = (db.table("guard_run").select("id").eq("target", TARGET).eq("status", PASS)
             .gte("started_at", iso_z(now - timedelta(hours=SKIP_HOURS))).limit(1).execute().data)
     return bool(rows)
 
 
-def export(db, now: datetime | None = None) -> dict:
-    now = now or datetime.now(timezone.utc)
-    since = iso_z(now - timedelta(days=RENOTE_DAYS))
-    rows: list = []
-    for sev in (FAIL, WARN):
-        if len(rows) < CAP:
+def _candidates(db, now: datetime) -> list:
+    since, rows = iso_z(now - timedelta(days=RENOTE_DAYS)), []
+    for rules in (True, False):
+        for sev in (FAIL, WARN):
             q = (db.table("guard_finding").select(COLS).eq("severity", sev).in_("state", ["open", "regressed"])
                  .is_("review->>reviewed_label", "null"))
+            q = q.in_("target", RULE_TARGETS) if rules else q.not_.in_("target", RULE_TARGETS)
             q = or_filter(or_filter(q, f"muted_until.is.null,muted_until.lt.{iso_z(now)}"),
                           f"review.is.null,review->>at.lt.{since}")
-            rows += q.order("first_seen", desc=True).limit(CAP - len(rows)).execute().data or []
-    findings = [{**f, "evidence": _evidence(db, f)} for f in rows]
+            rows += q.order("first_seen", desc=True).limit(FETCH).execute().data or []
+    return rows
+
+
+def export(db, now: datetime | None = None) -> dict:
+    now = now or datetime.now(timezone.utc)
+    findings = _entries(db, _candidates(db, now))
     return {"prompt_version": prompt_version(), "generated_at": now.isoformat(),
             "input_hash": _sha(json.dumps(findings, sort_keys=True, default=str), 16), "findings": findings}
 
@@ -89,11 +122,12 @@ def _record(db, status: str, error: str | None, notes: int) -> None:
 
 
 def valid_notes(notes, exported: dict, model: str) -> list[dict]:
-    known, out = {f["fingerprint"] for f in exported["findings"]}, {}
+    known, out = {f["fingerprint"]: f for f in exported["findings"]}, {}
     for n in notes if isinstance(notes, list) else []:
         fp = n.get("fingerprint") if isinstance(n, dict) else None
         if isinstance(fp, str) and fp in known and fp not in out and n.get("label") in LABELS:
-            out[fp] = {"fingerprint": fp, "label": n["label"], "explanation": str(n.get("explanation", ""))[:2000],
+            out[fp] = {"fingerprint": fp, "fingerprints": known[fp].get("fingerprints") or [fp], "label": n["label"],
+                       "explanation": str(n.get("explanation", ""))[:2000],
                        "evidence": str(n.get("evidence", ""))[:4000], "prompt_version": exported["prompt_version"],
                        "model": model, "input_hash": exported["input_hash"]}
     return list(out.values())
@@ -106,15 +140,16 @@ def ingest(db, notes, exported: dict, model: str, now: datetime | None = None) -
     at = (now or datetime.now(timezone.utc)).isoformat()
     by_fp = {f["fingerprint"]: f for f in exported["findings"]}
     for n in rows:
-        review = {k: v for k, v in n.items() if k != "fingerprint"} | {"at": at}
+        review = {k: v for k, v in n.items() if k not in ("fingerprint", "fingerprints")} | {"at": at}
         f = by_fp[n["fingerprint"]]
         db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal) \
-            .eq("fingerprint", n["fingerprint"]).execute()
+            .in_("fingerprint", n["fingerprints"]).execute()
         events.record(db, ACTOR, "review", target=f.get("target"), check=f.get("check_name"),
-                      fingerprints=[n["fingerprint"]], summary=f"{n['label']} · {n['explanation'][:200]}",
+                      fingerprints=n["fingerprints"], summary=f"{n['label']} · {n['explanation'][:200]}",
                       detail=review)
     _record(db, PASS, None, len(rows))
-    needs = [{**by_fp[n["fingerprint"]], **n} for n in rows if n["label"] == "needs_person"]
+    needs = [{**by_fp[n["fingerprint"]], **n, "fingerprint": fp}
+             for n in rows if n["label"] == "needs_person" for fp in n["fingerprints"]]
     if needs:
         delivery.publish(db, messages.review(needs), f"review:{exported['input_hash']}", items=needs,
                          make=messages.review)

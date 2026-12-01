@@ -6,6 +6,8 @@ You review open Sectors Guard findings. For each finding, decide whether it is a
 
 `layer2/input.json` holds `findings`. Each finding has `fingerprint`, `target`, `check_name`, `key`, `period`, `severity`, `message`, `first_seen`, and `evidence`. The evidence is up to 8 recent rows from the table the rule reads, for the finding's symbol, on or before its period.
 
+An entry with `count` stands for that many findings with the same check and the same message apart from the key, which usually share one cause. `examples` lists some of their keys. Write one note for the entry, using its `fingerprint`; it applies to every finding in the group, so label it by what holds for all of them.
+
 ## Data context
 
 - Annual financials merge sources per field: manual input, then the financial sheets, then Yahoo. Quarterly financials merge the sheets, then Yahoo. One row can mix sources, so a value can disagree with its neighbours for that reason alone.
