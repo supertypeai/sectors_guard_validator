@@ -75,6 +75,16 @@ def test_ingest_applies_a_group_note_to_every_member_and_only_them(monkeypatch):
     assert [n["fingerprint"] for n in sent[0]] == ["s1", "s2", "s9"]
 
 
+def test_a_large_group_is_updated_in_chunks_covering_every_member():
+    members = [f"m{i}" for i in range(250)]
+    exported = {"prompt_version": "p", "input_hash": "h",
+                "findings": [{**sector("m0", "Oil"), "fingerprints": members, "count": 250}]}
+    db = FakeDB()
+    layer2.ingest(db, [{"fingerprint": "m0", "label": "expected", "explanation": "x"}], exported, "m")
+    chunks = [a[1] for t, ops in db.calls if t == "guard_finding" for n, a, _ in ops if n == "in_"]
+    assert [len(c) for c in chunks] == [100, 100, 50] and sum(chunks, []) == members
+
+
 def test_label_records_verdict_and_claude_label_for_agreement():
     db = FakeDB(rows={"guard_finding": [{"target": "t", "check_name": "c", "review": {"label": "expected"}}]})
     out = layer2.label(db, "a", "ana", "real_error", datetime(2026, 11, 30, tzinfo=timezone.utc))

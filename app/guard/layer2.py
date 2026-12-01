@@ -11,6 +11,7 @@ from postgrest.types import ReturnMethod
 from ..core.fetch import or_filter
 from ..core.severity import FAIL, WARN
 from . import delivery, events, messages
+from .actions import _chunks
 from .core import ERROR, PASS, iso_z
 from .registry import TARGETS
 
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("layer2_prompt.md")
 TARGET = "layer2"
 CAP, EVIDENCE_ROWS, PAGE_AFTER, SKIP_HOURS, RENOTE_DAYS, FETCH, EXAMPLES = 40, 8, 3, 20, 7, 500, 5
+EVIDENCE_TRIES = 2 * CAP
 ACTOR = "claude"
 LABELS = ("real_error", "expected", "needs_person")
 COLS = "fingerprint,target,check_name,key,period,severity,state,message,first_seen"
@@ -50,7 +52,7 @@ def _symbol(f: dict):
 def _evidence(db, f: dict) -> list:
     try:
         rule, sym = _rule(f["target"], f["check_name"]), _symbol(f)
-        if rule is None or not isinstance(sym, str):
+        if not _eligible(f):
             return []
         spec = next(iter(rule.loads.values()))
         q = db.table(spec.table).select(spec.columns).eq("symbol", sym)
@@ -64,8 +66,12 @@ def _evidence(db, f: dict) -> list:
         return []
 
 
+def _eligible(f: dict) -> bool:
+    return _rule(f["target"], f["check_name"]) is not None and isinstance(_symbol(f), str)
+
+
 def _group(f: dict) -> tuple:
-    if _rule(f["target"], f["check_name"]) and isinstance(_symbol(f), str):
+    if _eligible(f):
         return (f["fingerprint"],)
     pattern = str(f.get("message") or "")
     values = {str(x) for v in (f.get("key") or {}).values() for x in (v if isinstance(v, list) else [v]) if x}
@@ -78,9 +84,11 @@ def _entries(db, rows: list) -> list:
     groups: dict = {}
     for f in rows:
         groups.setdefault(_group(f), []).append(f)
-    with_evidence, rest = [], []
+    with_evidence, rest, tries = [], [], 0
     for members in groups.values():
-        evidence = _evidence(db, members[0]) if len(with_evidence) < CAP else []
+        look = len(with_evidence) < CAP and tries < EVIDENCE_TRIES and _eligible(members[0])
+        tries += look
+        evidence = _evidence(db, members[0]) if look else []
         entry = {**members[0], "evidence": evidence, "fingerprints": [m["fingerprint"] for m in members]}
         if len(members) > 1:
             entry |= {"count": len(members), "examples": [m.get("key") for m in members[:EXAMPLES]]}
@@ -142,8 +150,9 @@ def ingest(db, notes, exported: dict, model: str, now: datetime | None = None) -
     for n in rows:
         review = {k: v for k, v in n.items() if k not in ("fingerprint", "fingerprints")} | {"at": at}
         f = by_fp[n["fingerprint"]]
-        db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal) \
-            .in_("fingerprint", n["fingerprints"]).execute()
+        for chunk in _chunks(n["fingerprints"]):
+            db.table("guard_finding").update({"review": review}, returning=ReturnMethod.minimal) \
+                .in_("fingerprint", chunk).execute()
         events.record(db, ACTOR, "review", target=f.get("target"), check=f.get("check_name"),
                       fingerprints=n["fingerprints"], summary=f"{n['label']} · {n['explanation'][:200]}",
                       detail=review)
