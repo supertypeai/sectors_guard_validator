@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import re
 import threading
 import time
 import uuid
@@ -13,17 +12,17 @@ from postgrest.types import ReturnMethod
 
 from ..core.severity import FAIL, WARN
 from . import events, messages
-from .core import WIB, iso_z, parse_ts
+from .core import EMAIL_RE, WIB, iso_z, parse_ts
 from .destinations import DESTINATIONS, LEGACY, SendError
 from .messages import ALERT, DIGEST, REPORTED, REVIEW, SYSTEM, Message, at_least
-from .registry import tables_for
+from .registry import specs, tables_for
+from .settings import SettingsStore
 
 logger = logging.getLogger(__name__)
 TABLE, CONFIG, KIND = "guard_delivery", "guard_setting", "destination"
 DAILY_CAP, MAX_ATTEMPTS, BATCH, CACHE_SECONDS = 3, 3, 50, 60
 QUIET_DAYS, REGRESSED_QUIET_HOURS, CLAIM_MINUTES, FP_CHUNK = 7, 24, 15, 200
 SENT = ("pending", "sending", "sent")
-EMAIL_RE = re.compile(r"^[^\s@,]+@[^\s@,]+\.[^\s@,]+$")
 ROUTING = ("shared", "tables")
 FIELDS = ("enabled", "events", "min_severity", "mode", "digest_hour", "target")
 EVENTS = {
@@ -117,6 +116,19 @@ def table_recipients(db, fresh: bool = False) -> dict[str, list[str]]:
     return out
 
 
+def own_recipients(db, fresh: bool = False) -> dict[str, list[str]]:
+    hit = _cache.get("own")
+    if hit and not fresh and time.monotonic() - hit[0] < CACHE_SECONDS:
+        return hit[1]
+    store, out = SettingsStore.load(db), {}
+    for (target, check), spec in specs().items():
+        emails = "recipients" in spec and store.resolve(target, check, {"recipients": spec["recipients"]})["recipients"]
+        if emails:
+            out[target] = emails.split(", ")
+    _cache["own"] = (time.monotonic(), out)
+    return out
+
+
 def finding_tables(f: dict) -> tuple:
     return tables_for(f.get("target") or "", f.get("check_name"))
 
@@ -131,9 +143,9 @@ def people_for(db, cfg: dict, tables) -> list[str]:
 
 
 def per_person(db, cfg: dict, items: list, tables_of=finding_tables) -> dict[str, list]:
-    mine: dict = defaultdict(list)
+    own, mine = own_recipients(db), defaultdict(list)
     for it in items:
-        for p in people_for(db, cfg, tables_of(it)):
+        for p in own.get(it.get("target")) or people_for(db, cfg, tables_of(it)):
             mine[p].append(it)
     return dict(mine)
 
@@ -267,35 +279,44 @@ def enqueue_digests(db, now: datetime, build, force: bool = False) -> list[str]:
         if n != "email":
             rows.append(_row(n, messages.digest(report, floor), key, now))
             continue
-        for tables, people in digest_audience(db, cfgs[n]):
-            msg = messages.digest(scoped(report, tables) if tables else report, floor)
+        for scope, people in digest_audience(db, cfgs[n]):
+            msg = messages.digest(scoped(report, scope) if any(scope) else report, floor)
             rows.append(_row(n, addressed(msg, people), f"{key}:{_key(*people)}", now))
     _enqueue(db, rows)
     return due
 
 
 def digest_audience(db, cfg: dict) -> list[tuple[tuple, list[str]]]:
-    shared = set(DESTINATIONS["email"].recipients(cfg))
-    mine: dict = defaultdict(set)
+    """Each scope is (tables, targets, skipped targets); an empty scope is the full report."""
+    shared, own = set(DESTINATIONS["email"].recipients(cfg)), own_recipients(db)
+    tables: dict = defaultdict(set)
     for table, people in owners(db, cfg).items():
         for p in people:
-            mine[p].add(table)
-    plans = {p: () for p in shared} | {p: tuple(sorted(ts)) for p, ts in mine.items() if p not in shared}
+            tables[p].add(table)
+    targets: dict = defaultdict(set)
+    for target, people in own.items():
+        for p in people:
+            targets[p].add(target)
     groups: dict = defaultdict(list)
-    for person, tables in sorted(plans.items()):
-        groups[tables].append(person)
+    for p in sorted(shared | tables.keys() | targets.keys()):
+        skip = tuple(sorted(t for t, people in own.items() if p not in people))
+        scope = ((), (), skip) if p in shared else (tuple(sorted(tables[p])), tuple(sorted(targets[p])), skip)
+        groups[scope].append(p)
     return list(groups.items())
 
 
-def scoped(r: dict, tables: tuple) -> dict:
-    mine = set(tables)
+def scoped(r: dict, scope: tuple) -> dict:
+    mine, targets, skip = set(scope[0]), set(scope[1]), set(scope[2])
+
+    def keep_target(t: str, check: str | None = None) -> bool:
+        if t in skip:
+            return False
+        return not (mine or targets) or t in targets or bool(mine & set(tables_for(t, check)))
 
     def keep(x: dict) -> bool:
-        return bool(mine & set(tables_for(x.get("target") or "", x.get("check_name"))))
+        return keep_target(x.get("target") or "", x.get("check_name"))
 
-    def keep_target(t: str) -> bool:
-        return bool(mine & set(tables_for(t)))
-
+    tables = scope[0]
     l2 = r["layer2"]
     return {**r, "tables": list(tables), "errored_targets": [t for t in r["errored_targets"] if keep_target(t)],
             "open_by_target": {t: n for t, n in r["open_by_target"].items() if keep_target(t)},

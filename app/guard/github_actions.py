@@ -210,7 +210,8 @@ def snapshot(now: datetime, s: dict) -> dict | None:
 class GitHubActions(Check):
     name = "github_actions"
     SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100),
-                "exclude": Setting(NOT_INGESTION)}
+                "exclude": Setting(NOT_INGESTION),
+                "recipients": Setting("", emails=True, help="Send alerts to these emails. Empty = shared list")}
 
     def run(self, ctx, db, s):
         if not token():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -12,6 +13,7 @@ from ..core.severity import FAIL, INFO, WARN
 
 WIB = ZoneInfo("Asia/Jakarta")
 PASS, ERROR, NO_DATA, SKIPPED = "PASS", "ERROR", "NO_DATA", "SKIPPED"
+EMAIL_RE = re.compile(r"^[^\s@,]+@[^\s@,]+\.[^\s@,]+$")
 
 
 def parse_ts(value) -> datetime | None:
@@ -28,9 +30,16 @@ class Setting:
     min: float | None = None
     max: float | None = None
     choices: tuple = ()
+    emails: bool = False
+    help: str = ""
 
     def coerce(self, value):
         kind = type(self.default)
+        if self.emails:
+            found = list(dict.fromkeys(e.lower() for e in re.split(r"[,;\s]+", str(value or "")) if e))
+            if bad := [e for e in found if not EMAIL_RE.match(e)]:
+                raise ValueError(f"invalid email: {', '.join(bad)}")
+            return ", ".join(found)
         if kind is bool:
             return value.strip().lower() in ("1", "true", "yes", "on") if isinstance(value, str) else bool(value)
         v = kind(value)
@@ -42,7 +51,7 @@ class Setting:
 
     def spec(self) -> dict:
         return {"default": self.default, "type": type(self.default).__name__,
-                "min": self.min, "max": self.max, "choices": list(self.choices)}
+                "min": self.min, "max": self.max, "choices": list(self.choices), "help": self.help}
 
 
 class Check:

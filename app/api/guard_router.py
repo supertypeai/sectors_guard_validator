@@ -244,8 +244,8 @@ def github_actions():
             .eq("target", name).in_("state", list(ACTIVE)).execute().data or [])
     open_ = {(r.get("key") or {}).get("id"): r for r in rows}
     return {"configured": bool(gha.token()), "org": gha.org(), "checked_at": snap.get("at"),
-            "workflows": [{**w, "finding": open_.get(gha.key(w)), "ingestion": gha.ingestion(w, s["exclude"])}
-                          for w in snap.get("workflows", [])]}
+            "workflows": [{**w, "finding": open_.get(gha.key(w))} for w in snap.get("workflows", [])
+                          if gha.ingestion(w, s["exclude"])]}
 
 
 class Review(BaseModel):
