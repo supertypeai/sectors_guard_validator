@@ -10,7 +10,9 @@ from .market import SUSPENSIONS
 
 DIVIDENDS = Load("idx_dividend", "symbol,date,dividend,dividend_original,yield")
 YTD_CLOSES = Load("idx_daily_data", "symbol,date,close", "date", since_year_start=True)
-REPORT = Load("idx_company_report", "symbol,market_cap,listing_date")
+REPORT = Load("idx_company_report", "symbol,listing_date")
+# The newest idx_daily_data row has no market_cap until a day later (BBCA, BBRI), so rank on the latest filled one
+CAPS = Load("idx_daily_data", "symbol,date,market_cap", "date", days=10, scoped=False)
 QUARTERS = Load("idx_combine_financials_quarterly", "symbol,date")
 MONTHLY = (("idx_one_percent_ownership", 1), ("idx_shareholders_composition", 1), ("idx_institution_transactions", 1))
 
@@ -135,11 +137,12 @@ def large_missing(table: str, months: int):
         if not by:
             return
         cur = max(by)
-        top = sorted((r for r in data["report"] if num(r["market_cap"])), key=lambda r: -num(r["market_cap"]))
-        for r in top[:s["top_n"]]:
-            if r["symbol"] not in by[cur]:
-                yield hit(f"{r['symbol']}: top-{s['top_n']} stock has no {table} row for {cur}",
-                          symbol=r["symbol"], period=cur.isoformat())
+        rows = sorted(data["caps"], key=lambda r: str(r["date"]))
+        caps = {r["symbol"]: m for r in rows if (m := num(r["market_cap"]))}
+        for sym in sorted(caps, key=caps.get, reverse=True)[:s["top_n"]]:
+            if sym not in by[cur]:
+                yield hit(f"{sym}: top-{s['top_n']} stock has no {table} row for {cur}",
+                          symbol=sym, period=cur.isoformat())
     return find
 
 
@@ -149,7 +152,7 @@ def _load_rules(table: str, months: int) -> list:
            Rule(f"{table}:shrink", {"rows": rows}, load_shrink(table, months), FAIL,
                 {**due, "min_ratio": Setting(0.9, 0.1, 1.0)})]
     if table == "idx_institution_transactions":
-        out.append(Rule(f"{table}:large_missing", {"rows": rows, "report": REPORT}, large_missing(table, months),
+        out.append(Rule(f"{table}:large_missing", {"rows": rows, "caps": CAPS}, large_missing(table, months),
                         WARN, {**due, "top_n": Setting(50, 5, 500)}))
     return out
 

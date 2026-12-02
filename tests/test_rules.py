@@ -1,11 +1,14 @@
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 
+import pandas as pd
 import pytest
 
 from app.guard.core import RunContext
 from app.guard.rules import completeness as comp
 from app.guard.rules import filings, market, sgx, stock_page, text
 from app.guard.rules import financials as fin
+from app.validators.idx_financial_validator import IDXFinancialValidator
 
 def found(check, data, ctx=None):
     ctx = ctx or RunContext(datetime(2026, 11, 27, 5, tzinfo=timezone.utc))
@@ -190,3 +193,34 @@ SGX_REPORT = {"symbol": "A.SI", "close": {"2026-11-25": 1.0, "2026-11-26": 1.0},
 def test_sgx_fail_rules(rules, name, data, bad):
     check = rule(rules, name)
     assert not found(check, data) and found(check, {**data, **bad})
+
+
+def test_large_missing_ranks_on_the_latest_filled_market_cap():
+    check = rule(comp.LOAD_RULES, "idx_institution_transactions:large_missing")
+    caps = [{"symbol": "BBCA.JK", "date": "2026-11-25", "market_cap": 7e14},
+            {"symbol": "BBCA.JK", "date": "2026-11-26", "market_cap": None},
+            *({"symbol": f"S{i}.JK", "date": "2026-11-26", "market_cap": 1e9 + i} for i in range(60))]
+    hits = found(check, {"rows": [{"symbol": "S0.JK", "date": "2026-10-31"}], "caps": caps})
+    assert "BBCA.JK" in [h["symbol"] for h in hits]
+
+
+def anomalies(method, rows):
+    out = asyncio.run(getattr(IDXFinancialValidator(), method)(pd.DataFrame(rows)))
+    return [(a["type"], a.get("id")) for a in out["anomalies"]]
+
+
+def test_sgx_filings_missing_price_is_fine_for_others_and_no_price_tags_and_counted_once():
+    rows = [{"id": i, "source": f"s{i}", "holder_name": "h", "timestamp": "2026-11-01", "interest_breakdown": None,
+             "price_per_share": [], "transaction_type": t, "tags": tags}
+            for i, (t, tags) in enumerate([("others", []), (None, ["management-fees"]), ("buy", []),
+                                           (None, ["married-deal"])])]
+    assert anomalies("_validate_sgx_filings", rows) == [("missing_price_per_share", 2),
+                                                        ("missing_price_per_share_invalid_tag", 3)]
+
+
+def test_news_allows_one_subsector_per_ticker():
+    rows = [{"id": 1, "tickers": ["A.JK", "B.JK"], "sub_sector": ["banks", "coal"]},
+            {"id": 2, "tickers": [], "sub_sector": ["banks"]},
+            {"id": 3, "tickers": ["A.JK"], "sub_sector": ["banks", "coal"]},
+            {"id": 4, "tickers": None, "sub_sector": ["banks", "coal"]}]
+    assert anomalies("_validate_news", rows) == [("invalid_subsector_length", 3), ("invalid_subsector_length", 4)]
