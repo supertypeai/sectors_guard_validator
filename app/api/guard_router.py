@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
-from ..guard import actions, delivery, events, expected, layer2, views
+from ..guard import actions, delivery, events, expected, layer2, lineage, views
 from ..guard import github_actions as gha
 from ..guard.core import WIB, parse_ts
 from ..guard.lifecycle import ACTIVE
@@ -129,7 +129,7 @@ def findings(view: str = "attention", severity: str | None = None, target: str |
     db = get_supabase_client()
     res = (f.apply(db.table("guard_finding").select(FINDING_COLS, count="exact"), _now())
            .order(f"{col}{'.desc' if desc else ''},fingerprint").range(offset, offset + limit).execute())
-    return {"findings": res.data or [], "total": res.count or 0}
+    return {"findings": [views.sourced(f) for f in res.data or []], "total": res.count or 0}
 
 
 @guard_router.get("/findings/groups")
@@ -153,7 +153,7 @@ def finding(fp: str):
         related = (db.table("guard_finding").select("fingerprint,target,check_name,severity,state,message,first_seen")
                    .contains("key", {"symbol": symbol}).in_("state", list(ACTIVE)).neq("fingerprint", fp)
                    .order("first_seen", desc=True).limit(20).execute().data or [])
-    return {"finding": f, "events": log, "related": related}
+    return {"finding": views.sourced(f), "events": log, "related": related}
 
 
 class Bulk(BaseModel):
@@ -243,10 +243,14 @@ def github_actions():
     rows = (db.table("guard_finding").select("fingerprint,key,state,severity,first_seen,muted_until")
             .eq("target", name).in_("state", list(ACTIVE)).execute().data or [])
     open_ = {(r.get("key") or {}).get("id"): r for r in rows}
+    flows = snap.get("workflows", [])
+    runs = {(w["repo"], w["file"]): w.get("last_run") for w in flows}
     return {"configured": bool(gha.token()), "org": gha.org(), "checked_at": snap.get("at"),
-            "workflows": [{**w, "finding": open_.get(gha.key(w)), "next_run": gha.next_run(w, now)}
-                          for w in snap.get("workflows", [])
-                          if gha.ingestion(w, s["exclude"])]}
+            "workflows": [{**w, "finding": open_.get(gha.key(w)), "next_run": gha.next_run(w, now),
+                           "writes": lineage.tables_of(w["repo"], w["file"])}
+                          for w in flows if gha.ingestion(w, s["exclude"])],
+            "unscheduled": [{**b, "last_run": runs.get((b["repo"], next(iter(b["workflows"]), None)))}
+                            for b in lineage.blind_spots()]}
 
 
 class Review(BaseModel):

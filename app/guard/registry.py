@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from . import lineage
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .github_actions import GitHubActions
@@ -79,3 +80,15 @@ def specs() -> dict:
 def due(hour_wib: int, weekday: int | None = None) -> list:
     return [t for t in TARGETS.values() if hour_wib in t.hours_wib
             and (weekday is None or not t.weekdays or weekday in t.weekdays)]
+
+
+def writers_for(target: str, check: str | None = None, key: dict | None = None) -> list[lineage.Writer]:
+    if target == GitHubActions.name:
+        parts = str((key or {}).get("id") or "").split("/")
+        return [lineage.gh(parts[1], parts[2])] if len(parts) == 3 else []
+    return lineage.writers(tables_for(target, check) or (check or target,))
+
+
+def source(target: str, check: str | None = None, key: dict | None = None) -> dict:
+    found = writers_for(target, check, key)
+    return {"writers": [w.to_json() for w in found], "fix_in": lineage.fix_in(found)}
