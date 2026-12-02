@@ -20,5 +20,5 @@ def test_github_actions_finding_points_at_its_own_workflow_and_alert_says_so():
 
 def test_blind_spots_are_the_writers_with_no_github_cron():
     assert {b["repo"] for b in lineage.blind_spots()} == {
-        "sectors_idx_daily_data", "broksum", "sectors_sgx_short_sell", "singapore_reits_pipeline",
+        "sectors_idx_daily_data", "broksum", "sectors_news", "sectors_sgx_short_sell", "singapore_reits_pipeline",
         "sectors_news_endpoint"}
