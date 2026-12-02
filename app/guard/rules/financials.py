@@ -37,6 +37,8 @@ WEBSITE = {
 }
 ISLAMIC = frozenset({"BANK.JK", "BRIS.JK", "BSIM.JK", "PNBS.JK", "BTPS.JK"})
 BANKS = Load("idx_company_profile", "symbol", filters=(("eq", "sub_sector_id", 19),))
+# insurance, financing, holding and investment companies: earnings above revenue is normal for them
+NON_OPERATING = Load("idx_company_profile", "symbol", filters=(("in_", "sub_sector_id", (4, 20, 21)),))
 
 
 def _get(row: dict, src):
@@ -89,6 +91,24 @@ def identity(label: str, lhs, rhs, skip_banks: bool = False, skip=frozenset()):
     return find
 
 
+def _year(period) -> int | None:
+    return int(period[:4]) if str(period)[:4].isdigit() else None
+
+
+def recent(spec: tuple, years: int = 2) -> tuple:
+    """Run a noisy rule on each company's latest `years` years only, so old history doesn't flood the queue."""
+    name, find, sev, settings = spec
+
+    def run(rows, data, s):
+        last: dict = {}
+        for r in rows:
+            if (y := _year(r["period"])) is not None:
+                last[r["symbol"]] = max(last.get(r["symbol"], y), y)
+        return find([r for r in rows if (y := _year(r["period"])) is not None
+                     and y > last[r["symbol"]] - s["years"]], data, s)
+    return name, run, sev, {**settings, "years": Setting(years, 1, 30)}
+
+
 def row_rule(test, message):
     def find(rows, data, s):
         for r in rows:
@@ -108,7 +128,7 @@ def ratio_spec(name: str, label: str, value, lo: float, hi: float) -> tuple:
     return name, find, INFO, {"min": Setting(lo, -10.0, 10.0), "max": Setting(hi, -10.0, 10.0)}
 
 
-def extreme_change(pct: float, multiple: float, min_rows: int) -> tuple:
+def extreme_change(pct: float, multiple: float, min_rows: int, years: int = 2) -> tuple:
     def find(rows, data, s):
         for sym, rs in group(rows).items():
             if len(rs) < s["min_rows"]:
@@ -126,7 +146,7 @@ def extreme_change(pct: float, multiple: float, min_rows: int) -> tuple:
                     yield hit(f"{sym}: {f} has {len(extreme)} extreme changes (>{s['pct']:g}%) in {periods}; "
                               f"average change {avg:.1f}%", symbol=sym, field=f)
     return find, {"pct": Setting(pct, 10.0, 10000.0), "avg_multiple": Setting(multiple, 1.0, 20.0),
-                  "min_rows": Setting(min_rows, 2, 20)}
+                  "min_rows": Setting(min_rows, 2, 20)}, years
 
 
 def scale_jump(rows, data, s):
@@ -181,9 +201,9 @@ def _same(field: str):
 
 FCF = ("fcf_identity", identity("FCF vs OCF - |capex|", _same("fcf"),
                                 calc(lambda o, c: o - abs(c), "ocf", "capex"), skip_banks=True), FAIL, _tol(0.05, 5e8))
-BALANCE = ("balance_identity", identity("assets vs liabilities + equity", _same("assets"),
-                                        calc(lambda l, e: l + e, "liabilities", "equity"), skip=ISLAMIC),
-           WARN, _tol(0.01, 1e8))
+BALANCE = recent(("balance_identity", identity("assets vs liabilities + equity", _same("assets"),
+                                               calc(lambda l, e: l + e, "liabilities", "equity"),
+                                               skip_banks=True, skip=ISLAMIC), WARN, _tol(0.01, 1e8)))
 NEGATIVE_REVENUE = ("negative_revenue", row_rule(lambda r, s: (r["revenue"] or 0) < 0,
                                                  lambda r, s: f"revenue {r['revenue']:,.0f}"), FAIL, {})
 IDENTITIES = [
@@ -199,11 +219,15 @@ IDENTITIES = [
 NCF_MISSING = ("net_cash_flow_missing",
                row_rule(lambda r, s: r["ncf"] is None and None not in (r["ocf"], r["cfi"], r["cff"]),
                         lambda r, s: "net cash flow missing while CFO, CFI and CFF are set"), INFO, {})
-REVENUE_ABOVE_EARNINGS = ("revenue_above_earnings",
-                          row_rule(lambda r, s: None not in (r["revenue"], r["earnings"])
-                                   and r["revenue"] <= r["earnings"],
-                                   lambda r, s: f"revenue {r['revenue']:,.0f} <= earnings {r['earnings']:,.0f}"),
-                          WARN, {})
+def revenue_above_earnings(rows, data, s):
+    skip = {p["symbol"] for p in data.get("non_operating", [])}
+    for r in rows:
+        if r["symbol"] not in skip and None not in (r["revenue"], r["earnings"]) and r["revenue"] <= r["earnings"]:
+            yield hit(f"{r['symbol']} {r['period']}: revenue {r['revenue']:,.0f} <= earnings {r['earnings']:,.0f}",
+                      symbol=r["symbol"], period=r["period"])
+
+
+REVENUE_ABOVE_EARNINGS = recent(("revenue_above_earnings", revenue_above_earnings, WARN, {}))
 RATIOS = [
     ratio_spec("ldr", "LDR", calc(_div, "gross_loan", "deposit"), 0.4, 1.3),
     ratio_spec("casa", "CASA", calc(lambda c, s_, t: _div(c + s_, c + s_ + t), "ca", "sa", "td"), 0.0, 1.0),
@@ -230,8 +254,8 @@ SIGN_SCALE = [
 
 
 def core_specs(change: tuple) -> list:
-    return [FCF, BALANCE, *IDENTITIES, NCF_MISSING, REVENUE_ABOVE_EARNINGS, *RATIOS,
-            ("extreme_change", change[0], WARN, change[1]), *SIGN_SCALE]
+    return [FCF, BALANCE, REVENUE_ABOVE_EARNINGS, *map(recent, [*IDENTITIES, NCF_MISSING, *RATIOS]),
+            recent(("extreme_change", change[0], WARN, change[1]), change[2]), *SIGN_SCALE]
 
 
 RAW = {"yahoo": YAHOO_ANNUAL, "sheets": SHEETS_ANNUAL, "manual": MANUAL_ANNUAL}
@@ -275,7 +299,8 @@ def _bind(find, source):
 
 
 def build(source: tuple, specs: list, prefix: str = "") -> tuple:
-    return tuple(Rule(f"{prefix}{name}", {"rows": source[0], "banks": BANKS}, _bind(find, source), sev, settings)
+    loads = {"rows": source[0], "banks": BANKS, "non_operating": NON_OPERATING}
+    return tuple(Rule(f"{prefix}{name}", loads, _bind(find, source), sev, settings)
                  for name, find, sev, settings in specs)
 
 
@@ -284,7 +309,7 @@ CROSS_SETTINGS = {"rel_tol": Setting(0.10, 0.0, 1.0), "abs_tol": Setting(5e8, 0.
                   "currency_min": Setting(5000.0, 100.0, 1e6), "currency_max": Setting(30000.0, 100.0, 1e7)}
 RAW_LOADS = {n: src[0] for n, src in RAW.items()}
 
-ANNUAL_RULES = build(COMBINE_ANNUAL, core_specs(extreme_change(75.0, 2.0, 2)))
+ANNUAL_RULES = build(COMBINE_ANNUAL, core_specs(extreme_change(75.0, 2.0, 2, years=3)))
 QUARTERLY_RULES = build(COMBINE_QUARTER, core_specs(extreme_change(100.0, 2.5, 4)) + [
     ("empty_latest", empty_latest, FAIL, {}), ("balance_missing", balance_missing, FAIL, {})])
 SOURCE_RULES = (

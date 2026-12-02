@@ -46,6 +46,21 @@ def test_fail_rules_fire_on_bad_rows_and_pass_on_good_rows(name, bad, good):
     assert fires(name, bad) and not fires(name, good)
 
 
+def test_noisy_rules_only_look_at_recent_years_and_skip_companies_they_do_not_fit():
+    off = row("2020", assets=100e12, liabilities=50e12, equity=10e12)
+    ok = row("2024", assets=60e12, liabilities=50e12, equity=10e12)
+    _, find, _, settings = spec("balance_identity")
+    s = {n: st.default for n, st in settings.items()}
+    assert not list(find([off, ok], {"banks": []}, s))
+    assert list(find([off, ok], {"banks": []}, {**s, "years": 10}))
+    assert not list(find([{**ok, "assets": 99e12}], {"banks": [{"symbol": "AAAA.JK"}]}, s))
+    holding = [row(revenue=1e9, earnings=5e9)]
+    assert fires("revenue_above_earnings", holding)
+    _, find, _, settings = spec("revenue_above_earnings")
+    assert not list(find(holding, {"non_operating": [{"symbol": "AAAA.JK"}]},
+                         {n: st.default for n, st in settings.items()}))
+
+
 def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
     check = rule(fin.SOURCE_RULES, "cross_source_scale")
 
