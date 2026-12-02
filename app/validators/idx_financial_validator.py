@@ -18,6 +18,9 @@ from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
 
 EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
+# sgx_filings tags (sgx_buyback_pipeline) where the holder pays nothing, so no price is expected
+NO_CONSIDERATION_TAGS = frozenset({"transfer", "award", "inheritance", "dividend-in-specie", "internal-restructuring",
+                                   "bonus-issue", "share-buyback"})
 
 
 class FetchError(RuntimeError):
@@ -2117,7 +2120,7 @@ class IDXFinancialValidator(DataValidator):
         """Validate idx_news table.
         Rules per row:
         1. Column 'sub_sector' must exist and be a list (or JSON array string) of unique strings.
-        2. Length of the sub_sector list must be <= 5.
+        2. No more subsectors than distinct tickers (one when there are no tickers).
         3. No duplicate (case-insensitive) entries inside the list.
         """
         anomalies: List[Dict[str, Any]] = []
@@ -2172,14 +2175,19 @@ class IDXFinancialValidator(DataValidator):
                     continue
 
                 normalized = [str(item).strip() for item in parsed_list if item not in (None, '')]
+                # sectors_news lists each mentioned ticker's subsector, or one LLM pick without tickers
+                tickers = row.get('tickers')
+                limit = max(1, len(set(tickers)) if isinstance(tickers, list) else 0)
 
-                if len(normalized) > 5:
+                if len(normalized) > limit:
                     anomalies.append({
                         "type": "invalid_subsector_length",
                         "row_index": int(idx),
                         "length": len(normalized),
                         "id": record_id,
-                        "message": f"Subsector list length {len(normalized)} exceeds maximum 5",
+                        "message": (f"{len(normalized)} subsectors for {len(set(tickers))} tickers"
+                                    if isinstance(tickers, list) and tickers
+                                    else f"{len(normalized)} subsectors without tickers, expected 1"),
                         "severity": "flagged"
                     })
 
@@ -2744,10 +2752,8 @@ class IDXFinancialValidator(DataValidator):
             else:
                 missing_price = pd.Series(True, index=data.index)
 
-            missing_price_rows = data[missing_price]
-            missing_buy_or_sell_rows = data[
-                transaction_types.isin(['buy', 'sell']) & missing_price
-            ]
+            buy_or_sell = transaction_types.isin(['buy', 'sell'])
+            missing_buy_or_sell_rows = data[buy_or_sell & missing_price]
 
             for _, row in missing_buy_or_sell_rows.iterrows():
                 anomalies.append({
@@ -2765,31 +2771,20 @@ class IDXFinancialValidator(DataValidator):
                     "tags": row.get('tags'),
                 })
 
-            # 3. Allow missing price_per_share only for award, transfer, or inheritance tags.
-            allowed_null_price_tags = {'award', 'transfer', 'inheritance'}
-
-            for _, row in missing_price_rows.iterrows():
+            # 3. Other transactions need a price when units changed hands for consideration.
+            # The scraper stores holders whose units did not move as 'others' with no amount
+            for _, row in data[~buy_or_sell & missing_price].iterrows():
                 tags = row.get('tags')
-                normalized_tags = set()
+                tag_set = {str(t).strip().lower() for t in (tags if isinstance(tags, list) else [tags] if tags else [])}
 
-                if isinstance(tags, list):
-                    normalized_tags = {
-                        str(tag).strip().lower()
-                        for tag in tags
-                    }
-
-                elif isinstance(tags, str):
-                    normalized_tags = {tags.strip().lower()}
-
-                if normalized_tags & allowed_null_price_tags:
+                if not self._moved_amount(row.get('price_per_share')) or tag_set & NO_CONSIDERATION_TAGS:
                     continue
 
                 anomalies.append({
                     "type": "missing_price_per_share_invalid_tag",
                     "message": (
-                        f"Missing price_per_share for {row.get('symbol')} on "
-                        f"{row.get('timestamp')} is only allowed for award, transfer, "
-                        f"or inheritance tags (ID: {row.get('id')})"
+                        f"{row.get('symbol')} on {row.get('timestamp')}: units changed hands with no "
+                        f"price_per_share, tags {', '.join(sorted(tag_set)) or 'none'} (ID: {row.get('id')})"
                     ),
                     "severity": "flagged",
                     "id": row.get('id'),
@@ -2825,6 +2820,12 @@ class IDXFinancialValidator(DataValidator):
             return None
 
         return interest.get('amount')
+
+    @staticmethod
+    def _moved_amount(price_per_share) -> bool:
+        return isinstance(price_per_share, list) and any(
+            isinstance(entry, dict) and entry.get('amount') for entry in price_per_share
+        )
 
     @staticmethod
     def _is_missing_price(price_per_share) -> bool:

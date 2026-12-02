@@ -6,7 +6,7 @@ from datetime import timedelta
 from ...core.severity import FAIL, INFO, WARN
 from ..core import Load, Rule, Setting
 from .common import day, group, hit, latest_by, num, rel_diff, tol
-from .completeness import DIVIDENDS
+from .completeness import DIVIDENDS, MARKET_CAPS, market_caps
 
 REPORT = Load("idx_company_report", "symbol,latest_close_date,last_close_price,market_cap,dividend_ttm,yield_ttm,"
                                     "historical_valuation")
@@ -35,6 +35,15 @@ def quarterly_behind(data, ctx, s):
 def report_close_behind(data, ctx, s):
     yield from _behind(data["report"], latest_by(data["daily"]), "latest_close_date",
                        "idx_company_report.latest_close_date")
+
+
+def report_market_cap_missing(data, ctx, s):
+    caps = market_caps(data["caps"])
+    gone = sorted((r["symbol"] for r in data["report"] if num(r["market_cap"]) is None and r["symbol"] in caps),
+                  key=lambda x: -caps[x])
+    if gone:
+        yield hit(f"idx_company_report.market_cap is NULL for {len(gone)} stocks that have one in idx_daily_data, "
+                  f"largest first: {', '.join(gone[:10])}", field="idx_company_report.market_cap")
 
 
 def peers_mcap(data, ctx, s):
@@ -165,6 +174,7 @@ def rel(v: float) -> dict:
 RULES = (
     Rule("quarterly_behind", {"metrics": METRICS, "quarters": QUARTERS}, quarterly_behind, FAIL),
     Rule("report_close_behind", {"report": REPORT, "daily": DAILY}, report_close_behind, FAIL),
+    Rule("report_market_cap_missing", {"report": REPORT, "caps": MARKET_CAPS}, report_market_cap_missing, WARN),
     Rule("peers_market_cap", {"report": REPORT, "peers": PEERS}, peers_mcap, WARN, rel(0.10)),
     Rule("sgx_report_close", {"report": SGX_REPORT, "daily": SGX_DAILY}, sgx_report_close, WARN, rel(0.005)),
     Rule("ttm_window", {"metrics": METRICS, "quarters": QUARTERS}, ttm_window, WARN,

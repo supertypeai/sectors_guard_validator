@@ -149,7 +149,7 @@ async def get_tables(_: None = Depends(verify_bearer_token)):
                 "name": "idx_news",
                 "description": "News table subsector tagging validation",
                 "validation_type": "News Subsector Validation",
-                "rules": "subsector list length <=5 and no duplicate entries"
+                "rules": "no more subsectors than distinct tickers (one without tickers) and no duplicate entries"
             },
             {
                 "name": "sgx_company_report",
@@ -191,7 +191,7 @@ async def get_tables(_: None = Depends(verify_bearer_token)):
                 "name": "sgx_filings",
                 "description": "SGX filings data - Duplicate and data completeness validation",
                 "validation_type": "SGX Filings Validation",
-                "rules": "1. Duplicate checks on composite key (source, holder_name, timestamp, interest_breakdown direct and deemed amount before and after); 2. Buy and sell transactions require price_per_share; 3. Missing price_per_share requires award, transfer, or inheritance tag"
+                "rules": "1. Duplicate checks on composite key (source, holder_name, timestamp, interest_breakdown direct and deemed amount before and after); 2. Buy and sell transactions require price_per_share; 3. Other transactions where units changed hands need price_per_share unless tagged transfer, award, inheritance, dividend-in-specie, internal-restructuring, bonus-issue or share-buyback"
             },
             {
                 "name": "sgx_companies",

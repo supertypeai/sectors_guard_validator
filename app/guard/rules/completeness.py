@@ -11,6 +11,7 @@ from .market import SUSPENSIONS
 DIVIDENDS = Load("idx_dividend", "symbol,date,dividend,dividend_original,yield")
 YTD_CLOSES = Load("idx_daily_data", "symbol,date,close", "date", since_year_start=True)
 REPORT = Load("idx_company_report", "symbol,market_cap,listing_date")
+MARKET_CAPS = Load("idx_daily_data", "symbol,date,market_cap", "date", days=10, scoped=False)
 QUARTERS = Load("idx_combine_financials_quarterly", "symbol,date")
 MONTHLY = (("idx_one_percent_ownership", 1), ("idx_shareholders_composition", 1), ("idx_institution_transactions", 1))
 
@@ -129,17 +130,25 @@ def load_shrink(table: str, months: int):
     return find
 
 
+def market_caps(rows) -> dict:
+    """Latest non-NULL market cap per symbol: the day's idx_daily_data row gets its market_cap a day later."""
+    out = {}
+    for r in sorted(rows, key=lambda r: str(r["date"])):
+        if cap := num(r["market_cap"]):
+            out[r["symbol"]] = cap
+    return out
+
+
 def large_missing(table: str, months: int):
     def find(data, ctx, s):
         by, _ = _periods(data, ctx, s, months)
         if not by:
             return
-        cur = max(by)
-        top = sorted((r for r in data["report"] if num(r["market_cap"])), key=lambda r: -num(r["market_cap"]))
-        for r in top[:s["top_n"]]:
-            if r["symbol"] not in by[cur]:
-                yield hit(f"{r['symbol']}: top-{s['top_n']} stock has no {table} row for {cur}",
-                          symbol=r["symbol"], period=cur.isoformat())
+        cur, caps = max(by), market_caps(data["caps"])
+        for sym in sorted(caps, key=lambda x: -caps[x])[:s["top_n"]]:
+            if sym not in by[cur]:
+                yield hit(f"{sym}: top-{s['top_n']} stock has no {table} row for {cur}",
+                          symbol=sym, period=cur.isoformat())
     return find
 
 
@@ -149,7 +158,7 @@ def _load_rules(table: str, months: int) -> list:
            Rule(f"{table}:shrink", {"rows": rows}, load_shrink(table, months), FAIL,
                 {**due, "min_ratio": Setting(0.9, 0.1, 1.0)})]
     if table == "idx_institution_transactions":
-        out.append(Rule(f"{table}:large_missing", {"rows": rows, "report": REPORT}, large_missing(table, months),
+        out.append(Rule(f"{table}:large_missing", {"rows": rows, "caps": MARKET_CAPS}, large_missing(table, months),
                         WARN, {**due, "top_n": Setting(50, 5, 500)}))
     return out
 

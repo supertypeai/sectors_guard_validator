@@ -109,6 +109,16 @@ def test_monthly_load_due_and_shrink_ignore_periods_after_the_expected_one():
     assert not found(shrink, {"rows": rows(9, 10) + rows(10, 10) + rows(11, 1)})
 
 
+def test_large_missing_ranks_by_the_latest_known_market_cap():
+    check = rule(comp.LOAD_RULES, "idx_institution_transactions:large_missing")
+    caps = [{"symbol": "BIG.JK", "date": "2026-11-26", "market_cap": 9e14},
+            {"symbol": "BIG.JK", "date": "2026-11-27", "market_cap": None},
+            *({"symbol": f"S{i}.JK", "date": "2026-11-27", "market_cap": 1e9 + i} for i in range(60))]
+    rows = [{"symbol": f"S{i}.JK", "date": "2026-10-31"} for i in range(60)]
+    assert [h["symbol"] for h in found(check, {"rows": rows, "caps": caps})] == ["BIG.JK"]
+    assert not found(check, {"rows": rows + [{"symbol": "BIG.JK", "date": "2026-10-31"}], "caps": caps})
+
+
 def test_position_vocab_flags_non_standard_titles():
     check = rule(text.RULES, "position_vocab")
     ok = {"symbol": "A.JK", "directors": [{"position": "Director"}], "commissioners": []}
@@ -148,6 +158,10 @@ REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price
     ("dividend_ttm_sum", {"report": [REPORT], "dividends": [{"symbol": "A.JK", "date": "2026-05-01", "dividend": 50}]},
      {"dividends": [{"symbol": "A.JK", "date": "2025-05-01", "dividend": 50}]}),
     ("yield_ttm_basis", {"report": [REPORT]}, {"report": [{**REPORT, "yield_ttm": 0.5}]}),
+    ("report_market_cap_missing", {"report": [{**REPORT, "market_cap": 5e12}], "caps": [
+        {"symbol": "A.JK", "date": "2026-11-26", "market_cap": 5e12},
+        {"symbol": "A.JK", "date": "2026-11-27", "market_cap": None}]},
+     {"report": [{**REPORT, "market_cap": None}]}),
     ("negative_peer_median", {"report": [REPORT]},
      {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "pe_peer_avg": -3}]}]}),
 ])
