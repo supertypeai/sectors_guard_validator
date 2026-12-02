@@ -7,6 +7,7 @@ from urllib.parse import quote
 from ..config import settings
 from ..core.severity import FAIL, INFO, WARN
 from .core import WIB
+from .lineage import summary
 
 SHOW = 10
 RANK = {FAIL: 3, WARN: 2, INFO: 1}
@@ -64,7 +65,9 @@ def alert(target: str | None, findings: list[dict], owner: str | None = None) ->
              + (f", {regressed} regressed" if regressed else "") + (f" (owner: {owner})" if owner else ""))
     lines = [f"- {f['severity']} {'' if one else (f.get('target') or target) + ' / '}{f['check_name']}"
              f"{' (regressed)' if f.get('state') == 'regressed' else ''}: {_clip(f['message'])}" for f in findings[:SHOW]]
-    return Message(ALERT, title, _more(lines, len(findings)), sev,
+    froms = dict.fromkeys(summary(f.get("target") or target or "", f.get("check_name")) for f in findings[:SHOW])
+    lines = _more(lines, len(findings)) + [f"Data from: {s}" for s in froms if s]
+    return Message(ALERT, title, lines, sev,
                    url("/findings?view=open" + (f"&target={quote(one)}" if one else "")),
                    [f["fingerprint"] for f in findings],
                    {"target": one, "targets": targets, "owner": owner, "count": len(findings), "regressed": regressed})

@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
-from ..guard import actions, delivery, events, expected, layer2, views
+from ..guard import actions, delivery, events, expected, layer2, lineage, views
 from ..guard import github_actions as gha
 from ..guard.core import WIB, parse_ts
 from ..guard.lifecycle import ACTIVE
@@ -153,7 +153,8 @@ def finding(fp: str):
         related = (db.table("guard_finding").select("fingerprint,target,check_name,severity,state,message,first_seen")
                    .contains("key", {"symbol": symbol}).in_("state", list(ACTIVE)).neq("fingerprint", fp)
                    .order("first_seen", desc=True).limit(20).execute().data or [])
-    return {"finding": f, "events": log, "related": related}
+    return {"finding": f, "events": log, "related": related,
+            "sources": lineage.for_finding(f["target"], f["check_name"])}
 
 
 class Bulk(BaseModel):
@@ -246,7 +247,13 @@ def github_actions():
     return {"configured": bool(gha.token()), "org": gha.org(), "checked_at": snap.get("at"),
             "workflows": [{**w, "finding": open_.get(gha.key(w)), "next_run": gha.next_run(w, now)}
                           for w in snap.get("workflows", [])
-                          if gha.ingestion(w, s["exclude"])]}
+                          if gha.ingestion(w, s["exclude"])],
+            "off_github": lineage.off_github()}
+
+
+@guard_router.get("/lineage")
+def data_sources():
+    return views.data_sources(get_supabase_client(), _now())
 
 
 class Review(BaseModel):

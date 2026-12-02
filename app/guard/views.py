@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 from ..core.fetch import fetch_all, or_filter
 from ..core.severity import FAIL, INFO, WARN
-from . import expected
+from . import expected, lineage
 from .core import WIB, iso_z, parse_ts
 from .lifecycle import ACTIVE, REPORTED
 from .registry import TARGETS, due
@@ -180,6 +180,16 @@ def changes(db, since: datetime, now: datetime) -> dict:
                       "findings": len(e["fingerprints"]), "via": (e.get("detail") or {}).get("via", "ui")}
                      for e in log],
     }
+
+
+def data_sources(db, now: datetime) -> dict:
+    rows = fetch_all(lambda: FindingFilter().apply(db.table("guard_finding").select("fingerprint,target,check_name"), now),
+                     order=("fingerprint",))
+    hits: dict = defaultdict(Counter)
+    for r in rows:
+        for t in lineage.tables(r["target"], r["check_name"]):
+            hits[t][r["target"]] += 1
+    return {**lineage.catalog(), "open": {t: {"count": sum(c.values()), "targets": sorted(c)} for t, c in hits.items()}}
 
 
 def reads(check) -> list[dict]:

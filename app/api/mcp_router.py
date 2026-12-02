@@ -298,6 +298,9 @@ TOOLS = {t.name: t for t in (
          "exceptions, recent activity, and every check's settings and source tables.", TargetName, _health),
     Tool("list_checks", "Targets with schedule, owner, upstream, and each check's settings (value, default, min/max, "
          "choices) and the tables it reads.", Checks, _checks),
+    Tool("data_sources", "Which repo, job or manual input writes each table the checks read, how it is triggered "
+         "(GitHub Actions, cron-job.org, Dagu, API, unscheduled), and the tables each database view is built from. "
+         "get_finding includes the same for one finding.", NoArgs, lambda a: gr.data_sources()),
     Tool("query_source", "Read rows from a table a check reads (prices, filings, financials...) to verify a "
          "finding against the data. Read-only, newest first, at most 200 rows.", Source,
          lambda a: gr._guarded(views.source_rows, gr.get_supabase_client(), a.table, a.columns, a.where,
