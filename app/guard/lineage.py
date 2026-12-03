@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 GITHUB, VIEW, FUNCTION, MANUAL = "GitHub Actions", "DB view", "DB function", "manual"
-CRON_JOB, DAGU, API, ON_DEMAND = "cron-job.org", "Dagu", "API on Fly", "run by hand"
+CRON_JOB, DAGU, API, ON_DEMAND = "cron-job.org", "Dagu", "API on Fly", "no schedule found"
 BACKEND = "supabase-backend"
 
 
@@ -84,6 +84,13 @@ WRITERS: dict[str, tuple[Writer, ...]] = {
 }
 WRITERS["idx_financial_sheets_quarterly"] = WRITERS["idx_financial_sheets_annual"]
 
+# Views whose wrong numbers usually come from the tables they combine, so findings name those writers too
+UPSTREAM = {
+    "idx_combine_financials_annual": ("idx_financials_annual", "idx_financial_sheets_annual", "idx_manual_input"),
+    "idx_combine_financials_quarterly": ("idx_financials_quarterly", "idx_financial_sheets_quarterly",
+                                         "idx_manual_input"),
+}
+
 ALIASES = {
     "pg_cron": ("rpc_functions",),
     "idx_daily_data_completeness": ("idx_daily_data",),
@@ -95,8 +102,12 @@ ALIASES = {
 }
 
 
+def _sourced(table: str) -> tuple:
+    return (table, *UPSTREAM.get(table, ()))
+
+
 def writers(tables) -> list[Writer]:
-    found = (w for t in tables for a in ALIASES.get(t, (t,)) for w in WRITERS.get(a, ()))
+    found = (w for t in tables for a in ALIASES.get(t, (t,)) for u in _sourced(a) for w in WRITERS.get(u, ()))
     return list(dict.fromkeys(found))
 
 

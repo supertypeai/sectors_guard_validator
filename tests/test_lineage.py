@@ -18,6 +18,13 @@ def test_github_actions_finding_points_at_its_own_workflow_and_alert_says_so():
     assert "(fix in broksum/daily-scrape.yml)" in messages.alert(None, [f]).lines[0]
 
 
+def test_fix_in_names_the_table_a_check_is_about_and_the_sources_behind_a_view():
+    assert source("sgx_dividends", "official_missing")["fix_in"] == \
+        "fix in sectors_sg_my_data_updater/sgx_corporate_actions.yml"
+    combined = {w["repo"] for w in source("financials_quarterly", "balance_missing")["writers"]}
+    assert combined == {"supabase-backend", "sectors_yf_data_updater", "idx_sheets_financial_data_extraction", None}
+
+
 def test_blind_spots_are_the_writers_with_no_github_cron():
     assert {b["repo"] for b in lineage.blind_spots()} == {
         "sectors_idx_daily_data", "broksum", "sectors_news", "sectors_sgx_short_sell", "singapore_reits_pipeline",

@@ -308,6 +308,7 @@ CROSS_SETTINGS = {"rel_tol": Setting(0.10, 0.0, 1.0), "abs_tol": Setting(5e8, 0.
                   "scale_min": Setting(300.0, 10.0, 1e6), "scale_max": Setting(3000.0, 10.0, 1e7),
                   "currency_min": Setting(5000.0, 100.0, 1e6), "currency_max": Setting(30000.0, 100.0, 1e7)}
 RAW_LOADS = {n: src[0] for n, src in RAW.items()}
+RAW_TABLES = tuple(spec.table for spec in RAW_LOADS.values())
 
 ANNUAL_RULES = build(COMBINE_ANNUAL, core_specs(extreme_change(75.0, 2.0, 2, years=3)))
 QUARTERLY_RULES = build(COMBINE_QUARTER, core_specs(extreme_change(100.0, 2.5, 4)) + [
@@ -316,8 +317,8 @@ SOURCE_RULES = (
     *build(YAHOO_ANNUAL, [(*FCF[:2], WARN, FCF[3]), BALANCE], "yahoo:"),
     *build(SHEETS_ANNUAL, [FCF, BALANCE], "sheets:"),
     *build(MANUAL_ANNUAL, [FCF, BALANCE], "manual:"),
-    Rule("cross_source_scale", RAW_LOADS, cross_source("scale"), FAIL, CROSS_SETTINGS),
+    Rule("cross_source_scale", RAW_LOADS, cross_source("scale"), FAIL, CROSS_SETTINGS, RAW_TABLES),
     Rule("cross_source_disagree", RAW_LOADS, cross_source("disagree"), INFO,
-         {**CROSS_SETTINGS, "rel_tol": Setting(0.5, 0.0, 1.0)}),
+         {**CROSS_SETTINGS, "rel_tol": Setting(0.5, 0.0, 1.0)}, RAW_TABLES),
 )
 WEBSITE_RULES = build(WEBSITE_SOURCE, [FCF, BALANCE, NEGATIVE_REVENUE])

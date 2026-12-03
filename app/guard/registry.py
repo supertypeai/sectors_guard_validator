@@ -56,7 +56,10 @@ LEGACY_SETTINGS = {
 
 
 def _tables(check) -> tuple:
-    own = getattr(check, "table", None) or next((spec.table for spec in check.loads.values()), None)
+    """The tables a check's findings are about: declared ones, else its own table, else its first load's."""
+    if declared := getattr(check, "tables", ()):
+        return declared
+    own =getattr(check, "table", None) or next((spec.table for spec in check.loads.values()), None)
     return (own,) if own else ()
 
 

@@ -214,7 +214,7 @@ REPORT_RULES = (
 DIVIDEND_RULES = (
     Rule("dividend_ttm_sum", {"report": REPORT, "dividends": DIVIDENDS}, dividend_ttm_sum, FAIL, rel(0.005)),
     Rule("official_missing", {"yahoo": YAHOO, "dividends": DIVIDENDS}, official_missing, WARN,
-         {"days": Setting(365, 30, 730)}),
+         {"days": Setting(365, 30, 730)}, tables=("sgx_dividend",)),
     Rule("payment_yield_high", {"report": REPORT}, payment_yield_high, WARN, {"max_yield": Setting(0.5, 0.05, 10.0)}),
     Rule("yield_high", {"report": REPORT}, yield_high, INFO, {"max_yield": Setting(0.3, 0.01, 10.0)}),
     Rule("upcoming_stale", {"report": REPORT}, upcoming_stale, WARN, {"grace_days": Setting(0, 0, 60)}),

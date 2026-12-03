@@ -107,8 +107,9 @@ class Load:
 
 
 class Rule(Check):
-    def __init__(self, name: str, loads: dict, find, severity: str = WARN, settings: dict | None = None):
-        self.name, self.loads, self.find = name, loads, find
+    def __init__(self, name: str, loads: dict, find, severity: str = WARN, settings: dict | None = None,
+                 tables: tuple = ()):
+        self.name, self.loads, self.find, self.tables = name, loads, find, tables
         self.SEVERITY, self.SETTINGS = severity, settings or {}
 
     def run(self, ctx, db, s):
