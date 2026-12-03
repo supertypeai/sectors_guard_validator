@@ -65,6 +65,17 @@ def test_noisy_rules_only_look_at_recent_years_and_skip_companies_they_do_not_fi
                          {n: st.default for n, st in settings.items()}))
 
 
+@pytest.mark.parametrize("name,r,fire", [
+    ("ebt_identity", row(ebt=497e9, earnings=374e9, tax=74e9, minorities=-49e9), False),
+    ("ebt_identity", row(ebt=150e9, earnings=100e9, tax=-50e9), False),
+    ("ebt_identity", row(ebt=300e9, earnings=100e9, tax=50e9, minorities=10e9), True),
+    ("revenue_above_earnings", row(revenue=-5e9, earnings=1e9), False),
+    ("revenue_above_earnings", row(revenue=1e9, earnings=5e9), True),
+])
+def test_ebt_takes_either_sign_and_revenue_above_earnings_leaves_negative_revenue_alone(name, r, fire):
+    assert fires(name, [r]) is fire
+
+
 @pytest.mark.parametrize("name,rows,sub_sector,skipped", [
     ("capex_scale", [row("2023", ocf=500e9, capex=50e9), row(ocf=500e9, capex=50e6)], 19, True),
     ("negative_revenue", [row(revenue=-1)], 21, True),

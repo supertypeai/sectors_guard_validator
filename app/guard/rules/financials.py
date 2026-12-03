@@ -188,10 +188,13 @@ def _deposits(r):
 
 
 def _ebt_options(r):
+    # sources disagree on the sign of tax and minorities, so accept either
     if None in (r["earnings"], r["tax"]):
         return None
-    base = r["earnings"] + r["tax"]
-    return (base, base + r["minorities"]) if r["minorities"] is not None else base
+    bases = (r["earnings"] + r["tax"], r["earnings"] - r["tax"])
+    if r["minorities"] is None:
+        return bases
+    return (*bases, *(b + sign * r["minorities"] for b in bases for sign in (1, -1)))
 
 
 def _div(a, b):
@@ -256,7 +259,8 @@ NCF_MISSING = ("net_cash_flow_missing",
 def revenue_above_earnings(rows, data, s):
     skip = {p["symbol"] for p in data.get("non_operating", [])}
     for r in rows:
-        if r["symbol"] not in skip and None not in (r["revenue"], r["earnings"]) and r["revenue"] <= r["earnings"]:
+        # revenue at or below zero is negative_revenue's finding
+        if r["symbol"] not in skip and None not in (r["revenue"], r["earnings"]) and 0 < r["revenue"] <= r["earnings"]:
             yield hit(f"{r['symbol']} {r['period']}: revenue {r['revenue']:,.0f} <= earnings {r['earnings']:,.0f}",
                       symbol=r["symbol"], period=r["period"])
 
