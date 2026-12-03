@@ -1408,51 +1408,8 @@ class IDXFinancialValidator(DataValidator):
                     dd = dd.dropna(subset=['date', 'close']) if {'date','close'}.issubset(dd.columns) else pd.DataFrame()
 
                     if not dd.empty:
-                        jakarta_tz = pytz.timezone('Asia/Jakarta')
-                        today = pd.Timestamp(datetime.now(jakarta_tz).date())
-                        start_90d = today - pd.Timedelta(days=90)
-                        start_52w = today - pd.Timedelta(weeks=52)
-                        start_ytd = pd.Timestamp(today.year, 1, 1)
-
-                        # Windowed subsets
-                        dd_90d = dd[(dd['date'] >= start_90d) & (dd['date'] <= today)]
-                        dd_52w = dd[(dd['date'] >= start_52w) & (dd['date'] <= today)]
-                        dd_ytd = dd[(dd['date'] >= start_ytd) & (dd['date'] <= today)]
-
-                        # Compute mins/maxes where applicable
-                        def _safe_max(frame):
-                            return float(frame['close'].max()) if not frame.empty else None
-                        def _safe_min(frame):
-                            return float(frame['close'].min()) if not frame.empty else None
-
-                        max_all = _safe_max(dd)
-                        min_all = _safe_min(dd)
-                        max_90d = _safe_max(dd_90d)
-                        min_90d = _safe_min(dd_90d)
-                        max_52w = _safe_max(dd_52w)
-                        min_52w = _safe_min(dd_52w)
-                        max_ytd = _safe_max(dd_ytd)
-                        min_ytd = _safe_min(dd_ytd)
-
-                        # High checks: recorded should be >= daily max
-                        if '90d_high' in values and max_90d is not None and values['90d_high'] + tol < max_90d:
-                            issues.append(f"90d_high {values['90d_high']:.1f} < daily max 90d {max_90d:.1f} in {max}")
-                        if '52w_high' in values and max_52w is not None and values['52w_high'] + tol < max_52w:
-                            issues.append(f"52w_high {values['52w_high']:.1f} < daily max 52w {max_52w:.1f}")
-                        if 'ytd_high' in values and max_ytd is not None and values['ytd_high'] + tol < max_ytd:
-                            issues.append(f"ytd_high {values['ytd_high']:.1f} < daily max ytd {max_ytd:.1f}")
-                        if 'all_time_high' in values and max_all is not None and values['all_time_high'] + tol < max_all:
-                            issues.append(f"all_time_high {values['all_time_high']:.1f} < daily max all_time {max_all:.1f}")
-
-                        # Low checks: recorded should be <= daily min
-                        if '90d_low' in values and min_90d is not None and values['90d_low'] - tol > min_90d:
-                            issues.append(f"90d_low {values['90d_low']:.1f} > daily min 90d {min_90d:.1f}")
-                        if '52w_low' in values and min_52w is not None and values['52w_low'] - tol > min_52w:
-                            issues.append(f"52w_low {values['52w_low']:.1f} > daily min 52w {min_52w:.1f}")
-                        if 'ytd_low' in values and min_ytd is not None and values['ytd_low'] - tol > min_ytd:
-                            issues.append(f"ytd_low {values['ytd_low']:.1f} > daily min ytd {min_ytd:.1f}")
-                        if 'all_time_low' in values and min_all is not None and values['all_time_low'] - tol > min_all:
-                            issues.append(f"all_time_low {values['all_time_low']:.1f} > daily min all_time {min_all:.1f}")
+                        today = pd.Timestamp(datetime.now(pytz.timezone('Asia/Jakarta')).date())
+                        issues += self._window_issues(values, dd, today, tol)
 
                 # If month <= 3 (Jan-Mar), YTD < 90d, otherwise 90d < YTD
                 current_month = data['date'].max().month if not data.empty and 'date' in data.columns else datetime.now().month
@@ -2673,7 +2630,7 @@ class IDXFinancialValidator(DataValidator):
         Validate SGX filings data
         1. Check for duplicates based on composite key: source, holder_name, date,
            and the direct and deemed amounts before and after (interest_breakdown)
-        2. All buy and sell should have price per share
+        2. Buy and sell with a stated consideration (transaction_value) should have price per share
         3. Other rows with no price per share are type others or carry a NO_PRICE_TAGS tag
         """
         anomalies = []
@@ -2748,8 +2705,14 @@ class IDXFinancialValidator(DataValidator):
                 missing_price = pd.Series(True, index=data.index)
 
             missing_price_rows = data[missing_price]
+            # Deemed-interest changes, transfers and offer acceptances file the consideration as N.A.,
+            # so a missing price is only a gap when the filing states a consideration
+            if 'transaction_value' in data.columns:
+                has_consideration = pd.to_numeric(data['transaction_value'], errors='coerce').fillna(0) > 0
+            else:
+                has_consideration = pd.Series(True, index=data.index)
             missing_buy_or_sell_rows = data[
-                transaction_types.isin(PRICED_TYPES) & missing_price
+                transaction_types.isin(PRICED_TYPES) & missing_price & has_consideration
             ]
 
             for _, row in missing_buy_or_sell_rows.iterrows():
@@ -2817,6 +2780,25 @@ class IDXFinancialValidator(DataValidator):
             return None
 
         return interest.get('amount')
+
+    @staticmethod
+    def _window_issues(values: dict, daily: pd.DataFrame, today: pd.Timestamp, tol: float) -> list[str]:
+        """Recorded highs/lows against daily closes. The writer drops each window's first day (it compares
+        now() with midnight dates), so the windows here start a day later. All-time is not compared:
+        the writer reads yfinance's corporate-action-adjusted history, idx_daily_data holds raw IDX prices."""
+        windows = {"90d": today - pd.Timedelta(days=89), "52w": today - pd.Timedelta(weeks=52) + pd.Timedelta(days=1),
+                   "ytd": pd.Timestamp(today.year, 1, 1)}
+        issues = []
+        for name, start in windows.items():
+            closes = daily.loc[(daily['date'] >= start) & (daily['date'] <= today), 'close']
+            if closes.empty:
+                continue
+            high, low = values.get(f"{name}_high"), values.get(f"{name}_low")
+            if high is not None and high + tol < closes.max():
+                issues.append(f"{name}_high {high:.1f} < daily max {name} {closes.max():.1f}")
+            if low is not None and low - tol > closes.min():
+                issues.append(f"{name}_low {low:.1f} > daily min {name} {closes.min():.1f}")
+        return issues
 
     @staticmethod
     def _is_missing_price(price_per_share) -> bool:
