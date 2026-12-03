@@ -172,6 +172,38 @@ def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
     assert not found(check, f(100))
 
 
+def test_filing_price_checks_each_trade_on_its_own_day_unless_both_sides_filed_it():
+    check = filings.RULES[0]
+    px = [{"symbol": "A.JK", "date": d, "low": lo, "high": lo + 10, "close": lo + 5}
+          for d, lo in (("2026-11-18", 95), ("2026-11-20", 250))]
+
+    def filing(fid, price, day="2026-11-18"):
+        return {"id": fid, "symbol": "A.JK", "timestamp": "2026-11-20T03:00:00+00:00", "price": price,
+                "price_transaction": [{"date": day, "price": price}]}
+
+    assert not found(check, {"filings": [filing(1, 100)], "prices": px})
+    assert [h["id"] for h in found(check, {"filings": [filing(1, 400), filing(2, 30)], "prices": px})] == [1, 2]
+    assert not found(check, {"filings": [filing(1, 400), filing(2, 400)], "prices": px})
+
+
+@pytest.mark.parametrize("latest,missing", [("2026-11-27", False), ("2026-11-26", True)])
+def test_sector_reports_on_monday_look_for_friday(monkeypatch, latest, missing):
+    import app.validators.idx_financial_validator as mod
+
+    class Monday(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 30, 9, tzinfo=tz)
+
+    monkeypatch.setattr(mod, "datetime", Monday)
+    v = IDXFinancialValidator()
+    monkeypatch.setattr(v, "_load_idxic_reference", lambda: {"sectors": {"energy"}, "sub_sectors": {"coal"}})
+    data = pd.DataFrame([{"sector": "Energy", "sub_sector": "Coal",
+                          "mcap_summary": {"monthly_performance": {latest: 1.0}}}])
+    anomalies = asyncio.run(v._validate_sector_reports(data))["anomalies"]
+    assert any(a["type"] == "missing_recent_data" for a in anomalies) is missing
+
+
 REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price": 1000, "dividend_ttm": 50,
           "yield_ttm": 0.05, "historical_valuation": [{"year": 2025, "enterprise_to_ebitda": 5, "pe_peer_avg": 10,
                                                        "pb_peer_avg": 1}]}
