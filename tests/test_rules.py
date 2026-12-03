@@ -37,7 +37,8 @@ def fires(name, rows):
 
 @pytest.mark.parametrize("name,bad,good", [
     ("fcf_identity", [row(fcf=100e9, ocf=300e9, capex=-150e9)], [row(fcf=150e9, ocf=300e9, capex=-150e9)]),
-    ("capex_scale", [row(ocf=500e9, capex=1e6)], [row(ocf=500e9, capex=50e9)]),
+    ("capex_scale", [row("2023", ocf=500e9, capex=50e9), row(ocf=500e9, capex=50e6)],
+     [row("2023", ocf=500e9, capex=40e6), row(ocf=500e9, capex=50e6)]),
     ("negative_revenue", [row(revenue=-1)], [row(revenue=0)]),
     ("negative_debt", [row(debt=-1)], [row(debt=0)]),
     ("scale_jump", [row("2023", revenue=1e9), row("2024", revenue=1e12)],
@@ -62,6 +63,18 @@ def test_noisy_rules_only_look_at_recent_years_and_skip_companies_they_do_not_fi
     _, find, _, settings = spec("revenue_above_earnings")
     assert not list(find(holding, {"non_operating": [{"symbol": "AAAA.JK"}]},
                          {n: st.default for n, st in settings.items()}))
+
+
+@pytest.mark.parametrize("name,rows,sub_sector,skipped", [
+    ("capex_scale", [row("2023", ocf=500e9, capex=50e9), row(ocf=500e9, capex=50e6)], 19, True),
+    ("negative_revenue", [row(revenue=-1)], 21, True),
+    ("negative_revenue", [row(revenue=-1)], 22, True),
+    ("negative_revenue", [row(revenue=-1)], 20, False),
+])
+def test_financial_companies_skip_rules_that_do_not_fit_them(name, rows, sub_sector, skipped):
+    _, find, _, settings = spec(name)
+    data = {"banks": [], "financial": [{"symbol": "AAAA.JK", "sub_sector_id": sub_sector}]}
+    assert bool(list(find(rows, data, {n: st.default for n, st in settings.items()}))) is not skipped
 
 
 def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
