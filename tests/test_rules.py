@@ -213,13 +213,24 @@ def anomalies(method, rows):
     return [(a["type"], a.get("id")) for a in out["anomalies"]]
 
 
-def test_sgx_filings_missing_price_is_fine_for_others_and_no_price_tags_and_counted_once():
+def test_sgx_filings_missing_price_needs_a_stated_consideration_and_is_fine_for_others_and_no_price_tags():
     rows = [{"id": i, "source": f"s{i}", "holder_name": "h", "timestamp": "2026-11-01", "interest_breakdown": None,
-             "price_per_share": [], "transaction_type": t, "tags": tags}
-            for i, (t, tags) in enumerate([("others", []), (None, ["management-fees"]), ("buy", []),
-                                           (None, ["married-deal"])])]
+             "price_per_share": [], "transaction_type": t, "tags": tags, "transaction_value": value}
+            for i, (t, tags, value) in enumerate([("others", [], None), (None, ["management-fees"], None),
+                                                  ("buy", [], 125000.0), (None, ["married-deal"], None),
+                                                  ("sell", [], None)])]
     assert anomalies("_validate_sgx_filings", rows) == [("missing_price_per_share", 2),
                                                         ("missing_price_per_share_invalid_tag", 3)]
+
+
+def test_high_low_windows_skip_their_first_day_and_all_time():
+    today = pd.Timestamp("2026-12-03")
+    daily = pd.DataFrame({"date": pd.to_datetime(["2026-09-04", "2026-09-07", "2026-12-02"]),
+                          "close": [3940.0, 3930.0, 3000.0]})
+    values = {"90d_high": 3930.0, "90d_low": 3000.0, "all_time_high": 1.0}
+    assert IDXFinancialValidator._window_issues(values, daily, today, 1e-6) == []
+    assert IDXFinancialValidator._window_issues({**values, "90d_high": 3900.0}, daily, today, 1e-6) == [
+        "90d_high 3900.0 < daily max 90d 3930.0"]
 
 
 def test_news_allows_one_subsector_per_ticker():
