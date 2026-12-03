@@ -128,6 +128,17 @@ def test_sgx_trailing_gap_skips_inactive_or_suspended_listings():
     assert not found(check, {**data, "listing": off})
 
 
+def test_idx_trading_rules_skip_delisted_companies():
+    data = {"prices": prices("A.JK", date(2026, 9, 1), date(2026, 10, 1)) + prices("B.JK", date(2026, 9, 1),
+                                                                                    date(2026, 10, 30)),
+            "universe": [], "suspensions": [], "profiles": []}
+    data["prices"] = [{**r, "volume": 0} if r["symbol"] == "A.JK" else r for r in data["prices"]]
+    for name in ("price_gap", "untraded_not_suspended"):
+        check = rule(market.IDX_RULES, name)
+        assert [h["symbol"] for h in found(check, data)] == ["A.JK"]
+        assert not found(check, {**data, "profiles": [{"symbol": "A.JK", "delisting_date": "2026-10-02"}]})
+
+
 def test_close_positive_groups_by_symbol():
     rows = [{"symbol": "X.SI", "date": d, "close": 0} for d in ("2026-01-02", "2026-01-05")]
     assert [h["symbol"] for h in found(market.SGX_RULES[0], {"prices": rows})] == ["X.SI"]
