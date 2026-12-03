@@ -1,11 +1,14 @@
+import asyncio
 from datetime import date, datetime, timedelta, timezone
 
+import pandas as pd
 import pytest
 
 from app.guard.core import RunContext
 from app.guard.rules import completeness as comp
 from app.guard.rules import filings, market, sgx, stock_page, text
 from app.guard.rules import financials as fin
+from app.validators.idx_financial_validator import IDXFinancialValidator
 
 def found(check, data, ctx=None):
     ctx = ctx or RunContext(datetime(2026, 11, 27, 5, tzinfo=timezone.utc))
@@ -44,6 +47,21 @@ def fires(name, rows):
 ])
 def test_fail_rules_fire_on_bad_rows_and_pass_on_good_rows(name, bad, good):
     assert fires(name, bad) and not fires(name, good)
+
+
+def test_noisy_rules_only_look_at_recent_years_and_skip_companies_they_do_not_fit():
+    off = row("2020", assets=100e12, liabilities=50e12, equity=10e12)
+    ok = row("2024", assets=60e12, liabilities=50e12, equity=10e12)
+    _, find, _, settings = spec("balance_identity")
+    s = {n: st.default for n, st in settings.items()}
+    assert not list(find([off, ok], {"banks": []}, s))
+    assert list(find([off, ok], {"banks": []}, {**s, "years": 10}))
+    assert not list(find([{**ok, "assets": 99e12}], {"banks": [{"symbol": "AAAA.JK"}]}, s))
+    holding = [row(revenue=1e9, earnings=5e9)]
+    assert fires("revenue_above_earnings", holding)
+    _, find, _, settings = spec("revenue_above_earnings")
+    assert not list(find(holding, {"non_operating": [{"symbol": "AAAA.JK"}]},
+                         {n: st.default for n, st in settings.items()}))
 
 
 def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
@@ -148,6 +166,10 @@ REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price
     ("dividend_ttm_sum", {"report": [REPORT], "dividends": [{"symbol": "A.JK", "date": "2026-05-01", "dividend": 50}]},
      {"dividends": [{"symbol": "A.JK", "date": "2025-05-01", "dividend": 50}]}),
     ("yield_ttm_basis", {"report": [REPORT]}, {"report": [{**REPORT, "yield_ttm": 0.5}]}),
+    ("report_market_cap_missing", {"report": [{**REPORT, "market_cap": 5e12}], "caps": [
+        {"symbol": "A.JK", "date": "2026-11-26", "market_cap": 5e12},
+        {"symbol": "A.JK", "date": "2026-11-27", "market_cap": None}]},
+     {"report": [{**REPORT, "market_cap": None}]}),
     ("negative_peer_median", {"report": [REPORT]},
      {"report": [{**REPORT, "historical_valuation": [{"year": 2025, "pe_peer_avg": -3}]}]}),
 ])
@@ -175,3 +197,34 @@ SGX_REPORT = {"symbol": "A.SI", "close": {"2026-11-25": 1.0, "2026-11-26": 1.0},
 def test_sgx_fail_rules(rules, name, data, bad):
     check = rule(rules, name)
     assert not found(check, data) and found(check, {**data, **bad})
+
+
+def test_large_missing_ranks_on_the_latest_filled_market_cap():
+    check = rule(comp.LOAD_RULES, "idx_institution_transactions:large_missing")
+    caps = [{"symbol": "BBCA.JK", "date": "2026-11-25", "market_cap": 7e14},
+            {"symbol": "BBCA.JK", "date": "2026-11-26", "market_cap": None},
+            *({"symbol": f"S{i}.JK", "date": "2026-11-26", "market_cap": 1e9 + i} for i in range(60))]
+    hits = found(check, {"rows": [{"symbol": "S0.JK", "date": "2026-10-31"}], "caps": caps})
+    assert "BBCA.JK" in [h["symbol"] for h in hits]
+
+
+def anomalies(method, rows):
+    out = asyncio.run(getattr(IDXFinancialValidator(), method)(pd.DataFrame(rows)))
+    return [(a["type"], a.get("id")) for a in out["anomalies"]]
+
+
+def test_sgx_filings_missing_price_is_fine_for_others_and_no_price_tags_and_counted_once():
+    rows = [{"id": i, "source": f"s{i}", "holder_name": "h", "timestamp": "2026-11-01", "interest_breakdown": None,
+             "price_per_share": [], "transaction_type": t, "tags": tags}
+            for i, (t, tags) in enumerate([("others", []), (None, ["management-fees"]), ("buy", []),
+                                           (None, ["married-deal"])])]
+    assert anomalies("_validate_sgx_filings", rows) == [("missing_price_per_share", 2),
+                                                        ("missing_price_per_share_invalid_tag", 3)]
+
+
+def test_news_allows_one_subsector_per_ticker():
+    rows = [{"id": 1, "tickers": ["A.JK", "B.JK"], "sub_sector": ["banks", "coal"]},
+            {"id": 2, "tickers": [], "sub_sector": ["banks"]},
+            {"id": 3, "tickers": ["A.JK"], "sub_sector": ["banks", "coal"]},
+            {"id": 4, "tickers": None, "sub_sector": ["banks", "coal"]}]
+    assert anomalies("_validate_news", rows) == [("invalid_subsector_length", 3), ("invalid_subsector_length", 4)]

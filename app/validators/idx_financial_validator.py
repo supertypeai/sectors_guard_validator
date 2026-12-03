@@ -20,6 +20,30 @@ from ..database.connection import get_supabase_client
 EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
 
 
+def _as_list(raw) -> Optional[list]:
+    """A list column read as a list, a JSON array string or a comma list; None if unsupported."""
+    if isinstance(raw, (list, tuple, np.ndarray)):
+        return list(raw)
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val.startswith('[') and val.endswith(']'):
+            try:
+                parsed = json.loads(val)
+                return parsed if isinstance(parsed, list) else [str(parsed)]
+            except ValueError:
+                return [p.strip().strip('"\'') for p in val[1:-1].split(',') if p.strip()]
+        if val.lower() in ('', 'none', 'null'):
+            return []
+        return [p.strip() for p in val.split(',') if p.strip()]
+    return [] if raw is None or pd.isna(raw) else None
+
+
+PRICED_TYPES = ("buy", "sell")
+# sgx_buyback_pipeline tags for movements that carry no cash price per share
+NO_PRICE_TAGS = frozenset({"award", "transfer", "inheritance", "director-fees", "management-fees", "bonus-issue",
+                           "dividend-in-specie", "scrip-dividend", "share-buyback", "internal-restructuring"})
+
+
 class FetchError(RuntimeError):
     pass
 
@@ -2117,50 +2141,27 @@ class IDXFinancialValidator(DataValidator):
         """Validate idx_news table.
         Rules per row:
         1. Column 'sub_sector' must exist and be a list (or JSON array string) of unique strings.
-        2. Length of the sub_sector list must be <= 5.
+        2. No more subsectors than tickers, or one when there are none: the writers
+           (sectors_news, sectors_news_endpoint) take one subsector per ticker.
         3. No duplicate (case-insensitive) entries inside the list.
         """
         anomalies: List[Dict[str, Any]] = []
         try:
-            if 'sub_sector' not in data.columns:
+            if missing := [c for c in ('sub_sector', 'tickers') if c not in data.columns]:
                 anomalies.append({
                     "type": "missing_required_columns",
-                    "columns": ['sub_sector'],
-                    "message": "Missing required column: sub_sector",
+                    "columns": missing,
+                    "message": f"Missing required columns: {', '.join(missing)}",
                     "severity": "flagged"
                 })
                 return {"anomalies": anomalies}
 
             for idx, row in data.iterrows():
                 raw_val = row.get('sub_sector')
-                parsed_list: List[str] = []
+                parsed_list = _as_list(raw_val)
                 record_id = row.get('id')
 
-                if isinstance(raw_val, list):
-                    parsed_list = raw_val
-                elif isinstance(raw_val, str):
-                    val = raw_val.strip()
-                    if val.startswith('[') and val.endswith(']'):
-                        try:
-                            import json
-                            parsed = json.loads(val)
-                            if isinstance(parsed, list):
-                                parsed_list = parsed
-                            else:
-                                parsed_list = [str(parsed)]
-                        except Exception:
-                            inner = val[1:-1]
-                            parsed_list = [p.strip().strip('"\'') for p in inner.split(',') if p.strip()]
-                    elif val == '' or val.lower() in ('none','null'):
-                        parsed_list = []
-                    else:
-                        if ',' in val:
-                            parsed_list = [p.strip() for p in val.split(',') if p.strip()]
-                        else:
-                            parsed_list = [val]
-                elif pd.isna(raw_val):
-                    parsed_list = []
-                else:
+                if parsed_list is None:
                     anomalies.append({
                         "type": "invalid_sub_sector_format",
                         "row_index": int(idx),
@@ -2172,14 +2173,16 @@ class IDXFinancialValidator(DataValidator):
                     continue
 
                 normalized = [str(item).strip() for item in parsed_list if item not in (None, '')]
+                tickers = {str(t).strip() for t in _as_list(row.get('tickers')) or [] if t not in (None, '')}
+                limit = max(1, len(tickers))
 
-                if len(normalized) > 5:
+                if len(normalized) > limit:
                     anomalies.append({
                         "type": "invalid_subsector_length",
                         "row_index": int(idx),
                         "length": len(normalized),
                         "id": record_id,
-                        "message": f"Subsector list length {len(normalized)} exceeds maximum 5",
+                        "message": f"{len(normalized)} subsectors but {len(tickers)} tickers (allowed {limit})",
                         "severity": "flagged"
                     })
 
@@ -2671,7 +2674,7 @@ class IDXFinancialValidator(DataValidator):
         1. Check for duplicates based on composite key: source, holder_name, date,
            and the direct and deemed amounts before and after (interest_breakdown)
         2. All buy and sell should have price per share
-        3. Price per share is null only where tags is award, or transfer or inheritance
+        3. Other rows with no price per share are type others or carry a NO_PRICE_TAGS tag
         """
         anomalies = []
         
@@ -2746,7 +2749,7 @@ class IDXFinancialValidator(DataValidator):
 
             missing_price_rows = data[missing_price]
             missing_buy_or_sell_rows = data[
-                transaction_types.isin(['buy', 'sell']) & missing_price
+                transaction_types.isin(PRICED_TYPES) & missing_price
             ]
 
             for _, row in missing_buy_or_sell_rows.iterrows():
@@ -2765,31 +2768,20 @@ class IDXFinancialValidator(DataValidator):
                     "tags": row.get('tags'),
                 })
 
-            # 3. Allow missing price_per_share only for award, transfer, or inheritance tags.
-            allowed_null_price_tags = {'award', 'transfer', 'inheritance'}
-
-            for _, row in missing_price_rows.iterrows():
+            # 3. Outside buy and sell (rule 2), a missing price needs the scraper's
+            # "others" type or a tag for a movement with no cash price.
+            for idx, row in missing_price_rows[~transaction_types.isin(PRICED_TYPES)].iterrows():
                 tags = row.get('tags')
-                normalized_tags = set()
-
-                if isinstance(tags, list):
-                    normalized_tags = {
-                        str(tag).strip().lower()
-                        for tag in tags
-                    }
-
-                elif isinstance(tags, str):
-                    normalized_tags = {tags.strip().lower()}
-
-                if normalized_tags & allowed_null_price_tags:
+                tags = tags if isinstance(tags, list) else [tags] if isinstance(tags, str) else []
+                if transaction_types[idx] == 'others' or {str(t).strip().lower() for t in tags} & NO_PRICE_TAGS:
                     continue
 
                 anomalies.append({
                     "type": "missing_price_per_share_invalid_tag",
                     "message": (
-                        f"Missing price_per_share for {row.get('symbol')} on "
-                        f"{row.get('timestamp')} is only allowed for award, transfer, "
-                        f"or inheritance tags (ID: {row.get('id')})"
+                        f"Missing price_per_share for {row.get('symbol')} on {row.get('timestamp')} "
+                        f"needs transaction_type others or a no-price tag ({', '.join(sorted(NO_PRICE_TAGS))}), "
+                        f"got type {row.get('transaction_type')!r} (ID: {row.get('id')})"
                     ),
                     "severity": "flagged",
                     "id": row.get('id'),

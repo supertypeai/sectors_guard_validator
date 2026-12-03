@@ -10,7 +10,7 @@ from ..core.severity import FAIL, INFO, WARN
 from . import expected
 from .core import WIB, iso_z, parse_ts
 from .lifecycle import ACTIVE, REPORTED
-from .registry import TARGETS, due
+from .registry import TARGETS, due, source
 
 IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 SAMPLES = 3
@@ -64,6 +64,10 @@ class FindingFilter:
         return q
 
 
+def sourced(f: dict) -> dict:
+    return {**f, "source": source(f["target"], f.get("check_name"), f.get("key"))}
+
+
 def _count(q) -> int:
     return q.limit(1).execute().count or 0
 
@@ -82,7 +86,7 @@ def groups(db, f: FindingFilter, now: datetime, by: str = "check") -> dict:
         g["regressed"] += r["state"] == "regressed"
         if RANK[r["severity"]] < RANK[g["severity"]]:
             g["severity"] = r["severity"]
-    out = [{"target": t, "check_name": c, **g} for (t, c), g in acc.items()]
+    out = [{"target": t, "check_name": c, **g, "source": source(t, c)} for (t, c), g in acc.items()]
     out.sort(key=lambda g: (RANK[g["severity"]], -g["count"], g["target"], g["check_name"] or ""))
     views = {v: _count(FindingFilter(v, source=f.source).apply(db.table("guard_finding").select("fingerprint", count="exact"),
                                               now, view_only=True)) for v in VIEWS}

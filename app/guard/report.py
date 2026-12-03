@@ -12,7 +12,7 @@ from .layer2 import TARGET as LAYER2
 from .lifecycle import ACTIVE
 
 logger = logging.getLogger(__name__)
-FINDING_COLS = "fingerprint,target,check_name,severity,state,message,first_seen,muted_until"
+FINDING_COLS = "fingerprint,target,check_name,key,severity,state,message,first_seen,muted_until"
 
 
 def build(db, now: datetime | None = None) -> dict:

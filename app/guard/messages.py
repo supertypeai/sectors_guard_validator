@@ -7,6 +7,7 @@ from urllib.parse import quote
 from ..config import settings
 from ..core.severity import FAIL, INFO, WARN
 from .core import WIB
+from .registry import source
 
 SHOW = 10
 RANK = {FAIL: 3, WARN: 2, INFO: 1}
@@ -55,6 +56,11 @@ def _more(lines: list, total: int) -> list:
     return lines + ([f"... and {total - SHOW} more"] if total > SHOW else [])
 
 
+def _fix(f: dict, target: str | None = None) -> str:
+    where = source(f.get("target") or target or "", f.get("check_name"), f.get("key"))["fix_in"]
+    return f" ({where})" if where else ""
+
+
 def alert(target: str | None, findings: list[dict], owner: str | None = None) -> Message:
     targets = list(dict.fromkeys(f.get("target") or target for f in findings))
     one = targets[0] if len(targets) == 1 else None
@@ -63,7 +69,8 @@ def alert(target: str | None, findings: list[dict], owner: str | None = None) ->
     title = (f"[Sectors Guard] {len(findings)} new {sev} finding(s) in {one or f'{len(targets)} targets'}"
              + (f", {regressed} regressed" if regressed else "") + (f" (owner: {owner})" if owner else ""))
     lines = [f"- {f['severity']} {'' if one else (f.get('target') or target) + ' / '}{f['check_name']}"
-             f"{' (regressed)' if f.get('state') == 'regressed' else ''}: {_clip(f['message'])}" for f in findings[:SHOW]]
+             f"{' (regressed)' if f.get('state') == 'regressed' else ''}: {_clip(f['message'])}{_fix(f, target)}"
+             for f in findings[:SHOW]]
     return Message(ALERT, title, _more(lines, len(findings)), sev,
                    url("/findings?view=open" + (f"&target={quote(one)}" if one else "")),
                    [f["fingerprint"] for f in findings],
@@ -77,7 +84,8 @@ def digest(r: dict, floor: str = FAIL) -> Message:
     lines += [f"Snooze ended: {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}" for f in r["snoozes_expired"]]
     if r["errored_targets"]:
         lines.append("Errored: " + ", ".join(r["errored_targets"]))
-    lines += [f"{f['severity']} {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}" for f in new[:15]]
+    lines += [f"{f['severity']} {f['target']} / {f['check_name']}: {_clip(f['message'], 160)}{_fix(f)}"
+              for f in new[:15]]
     if len(new) > 15:
         lines.append(f"... and {len(new) - 15} more new or regressed")
     if r.get("held_alerts"):
@@ -102,7 +110,7 @@ def digest(r: dict, floor: str = FAIL) -> Message:
 
 
 def reported(f: dict, actor: str, details: str = "") -> Message:
-    lines = [f"Target: {f['target']}", f"Severity: {f['severity']}", f"Reported by: {actor}"]
+    lines = [f"Target: {f['target']}{_fix(f)}", f"Severity: {f['severity']}", f"Reported by: {actor}"]
     if f.get("key"):
         lines.append("Key: " + ", ".join(f"{k}={v}" for k, v in f["key"].items()))
     if f.get("period"):
