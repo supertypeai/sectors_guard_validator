@@ -2506,7 +2506,8 @@ class IDXFinancialValidator(DataValidator):
             # Get today and yesterday dates
             jakarta_tz = pytz.timezone('Asia/Jakarta')
             today = datetime.now(jakarta_tz).date()
-            yesterday = today - timedelta(days=1)
+            # a Monday run looks for Friday, not Sunday
+            yesterday = TradingCalendar.for_market("IDX").previous_trading_day(today)
 
             # Convert to string format for comparison
             today_str = today.strftime('%Y-%m-%d')
@@ -2612,7 +2613,7 @@ class IDXFinancialValidator(DataValidator):
                         "type": "missing_recent_data",
                         "sector": sector,
                         "sub_sector": sub_sector,
-                        "message": f"Sector '{sector}' - Sub-sector '{sub_sector}': monthly_performance does not contain data for {yesterday_str} (yesterday) or {today_str} (today). Latest date: {latest_date}",
+                        "message": f"Sector '{sector}' - Sub-sector '{sub_sector}': monthly_performance does not contain data for {yesterday_str} (previous trading day) or {today_str} (today). Latest date: {latest_date}",
                         "expected_dates": [yesterday_str, today_str],
                         "latest_available_date": latest_date,
                         "severity": "flagged"

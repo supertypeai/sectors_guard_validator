@@ -37,7 +37,8 @@ def fires(name, rows):
 
 @pytest.mark.parametrize("name,bad,good", [
     ("fcf_identity", [row(fcf=100e9, ocf=300e9, capex=-150e9)], [row(fcf=150e9, ocf=300e9, capex=-150e9)]),
-    ("capex_scale", [row(ocf=500e9, capex=1e6)], [row(ocf=500e9, capex=50e9)]),
+    ("capex_scale", [row("2023", ocf=500e9, capex=50e9), row(ocf=500e9, capex=50e6)],
+     [row("2023", ocf=500e9, capex=40e6), row(ocf=500e9, capex=50e6)]),
     ("negative_revenue", [row(revenue=-1)], [row(revenue=0)]),
     ("negative_debt", [row(debt=-1)], [row(debt=0)]),
     ("scale_jump", [row("2023", revenue=1e9), row("2024", revenue=1e12)],
@@ -62,6 +63,29 @@ def test_noisy_rules_only_look_at_recent_years_and_skip_companies_they_do_not_fi
     _, find, _, settings = spec("revenue_above_earnings")
     assert not list(find(holding, {"non_operating": [{"symbol": "AAAA.JK"}]},
                          {n: st.default for n, st in settings.items()}))
+
+
+@pytest.mark.parametrize("name,r,fire", [
+    ("ebt_identity", row(ebt=497e9, earnings=374e9, tax=74e9, minorities=-49e9), False),
+    ("ebt_identity", row(ebt=150e9, earnings=100e9, tax=-50e9), False),
+    ("ebt_identity", row(ebt=300e9, earnings=100e9, tax=50e9, minorities=10e9), True),
+    ("revenue_above_earnings", row(revenue=-5e9, earnings=1e9), False),
+    ("revenue_above_earnings", row(revenue=1e9, earnings=5e9), True),
+])
+def test_ebt_takes_either_sign_and_revenue_above_earnings_leaves_negative_revenue_alone(name, r, fire):
+    assert fires(name, [r]) is fire
+
+
+@pytest.mark.parametrize("name,rows,sub_sector,skipped", [
+    ("capex_scale", [row("2023", ocf=500e9, capex=50e9), row(ocf=500e9, capex=50e6)], 19, True),
+    ("negative_revenue", [row(revenue=-1)], 21, True),
+    ("negative_revenue", [row(revenue=-1)], 22, True),
+    ("negative_revenue", [row(revenue=-1)], 20, False),
+])
+def test_financial_companies_skip_rules_that_do_not_fit_them(name, rows, sub_sector, skipped):
+    _, find, _, settings = spec(name)
+    data = {"banks": [], "financial": [{"symbol": "AAAA.JK", "sub_sector_id": sub_sector}]}
+    assert bool(list(find(rows, data, {n: st.default for n, st in settings.items()}))) is not skipped
 
 
 def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
@@ -102,6 +126,17 @@ def test_sgx_trailing_gap_skips_inactive_or_suspended_listings():
     assert [h["symbol"] for h in found(check, data)] == ["A.SI"]
     off = [{"symbol": "A.SI", "is_active": True, "is_suspended": True}]
     assert not found(check, {**data, "listing": off})
+
+
+def test_idx_trading_rules_skip_delisted_companies():
+    data = {"prices": prices("A.JK", date(2026, 9, 1), date(2026, 10, 1)) + prices("B.JK", date(2026, 9, 1),
+                                                                                    date(2026, 10, 30)),
+            "universe": [], "suspensions": [], "profiles": []}
+    data["prices"] = [{**r, "volume": 0} if r["symbol"] == "A.JK" else r for r in data["prices"]]
+    for name in ("price_gap", "untraded_not_suspended"):
+        check = rule(market.IDX_RULES, name)
+        assert [h["symbol"] for h in found(check, data)] == ["A.JK"]
+        assert not found(check, {**data, "profiles": [{"symbol": "A.JK", "delisting_date": "2026-10-02"}]})
 
 
 def test_close_positive_groups_by_symbol():
@@ -146,6 +181,38 @@ def test_filing_price_uses_wib_day_and_flags_off_range_and_missing_rows():
     assert not found(check, f(100, "2026-11-24T10:00:00+00:00"))
     px[0].update(close=None, low=None, high=None)
     assert not found(check, f(100))
+
+
+def test_filing_price_checks_each_trade_on_its_own_day_unless_both_sides_filed_it():
+    check = filings.RULES[0]
+    px = [{"symbol": "A.JK", "date": d, "low": lo, "high": lo + 10, "close": lo + 5}
+          for d, lo in (("2026-11-18", 95), ("2026-11-20", 250))]
+
+    def filing(fid, price, day="2026-11-18"):
+        return {"id": fid, "symbol": "A.JK", "timestamp": "2026-11-20T03:00:00+00:00", "price": price,
+                "price_transaction": [{"date": day, "price": price}]}
+
+    assert not found(check, {"filings": [filing(1, 100)], "prices": px})
+    assert [h["id"] for h in found(check, {"filings": [filing(1, 400), filing(2, 30)], "prices": px})] == [1, 2]
+    assert not found(check, {"filings": [filing(1, 400), filing(2, 400)], "prices": px})
+
+
+@pytest.mark.parametrize("latest,missing", [("2026-11-27", False), ("2026-11-26", True)])
+def test_sector_reports_on_monday_look_for_friday(monkeypatch, latest, missing):
+    import app.validators.idx_financial_validator as mod
+
+    class Monday(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 30, 9, tzinfo=tz)
+
+    monkeypatch.setattr(mod, "datetime", Monday)
+    v = IDXFinancialValidator()
+    monkeypatch.setattr(v, "_load_idxic_reference", lambda: {"sectors": {"energy"}, "sub_sectors": {"coal"}})
+    data = pd.DataFrame([{"sector": "Energy", "sub_sector": "Coal",
+                          "mcap_summary": {"monthly_performance": {latest: 1.0}}}])
+    anomalies = asyncio.run(v._validate_sector_reports(data))["anomalies"]
+    assert any(a["type"] == "missing_recent_data" for a in anomalies) is missing
 
 
 REPORT = {"symbol": "A.JK", "latest_close_date": "2026-11-26", "last_close_price": 1000, "dividend_ttm": 50,

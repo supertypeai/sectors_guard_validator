@@ -16,6 +16,11 @@ SUSPENSIONS = Load("idx_suspension", "symbol,suspension_date", empty_ok=True)
 SPLITS = Load("sgx_stock_split", "symbol,date", empty_ok=True)
 SGX_LISTING = Load("sgx_companies", "symbol,is_active,is_suspended")
 UNIVERSE = Load("idx_company_report", "symbol")
+PROFILES = Load("idx_company_profile", "symbol,delisting_date")
+
+
+def _delisted(data, latest) -> set:
+    return {p["symbol"] for p in data.get("profiles", ()) if (d := day(p.get("delisting_date"))) and d <= latest}
 
 
 def close_positive(data, ctx, s):
@@ -71,7 +76,8 @@ def gaps(market: str):
             return
         cal, first, latest = TradingCalendar.for_market(market), all_days[0], all_days[-1]
         susp, by = group(data.get("suspensions", ())), group(data["prices"])
-        off = {c["symbol"] for c in data.get("listing", ()) if not c["is_active"] or c["is_suspended"]}
+        off = {c["symbol"] for c in data.get("listing", ()) if not c["is_active"] or c["is_suspended"]} \
+            | _delisted(data, latest)
         for sym in sorted(set(by) | {u["symbol"] for u in data.get("universe", ())}):
             dates, traded = _days(by.get(sym, ())), _traded(by.get(sym, ()))
             if not dates:
@@ -94,7 +100,10 @@ def untraded(data, ctx, s):
     if not all_days:
         return
     latest, susp, cal = all_days[-1], group(data["suspensions"]), TradingCalendar.for_market("IDX")
+    gone = _delisted(data, latest)
     for sym, rs in group(data["prices"]).items():
+        if sym in gone:
+            continue
         last = (_traded(rs) or [None])[-1]
         if last and cal.trading_days_between(last, latest + timedelta(days=1)) <= s["max_trading_days"]:
             continue
@@ -113,7 +122,8 @@ SGX_RULES = (
     Rule("price_gap", {"prices": SGX_DAILY, "listing": SGX_LISTING}, gaps("SGX"), FAIL, GAP),
 )
 IDX_RULES = (
-    Rule("price_gap", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "universe": UNIVERSE}, gaps("IDX"), FAIL, GAP),
-    Rule("untraded_not_suspended", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS}, untraded, WARN,
+    Rule("price_gap", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "universe": UNIVERSE, "profiles": PROFILES},
+         gaps("IDX"), FAIL, GAP),
+    Rule("untraded_not_suspended", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "profiles": PROFILES}, untraded, WARN,
          {"max_trading_days": Setting(5, 1, 60)}),
 )

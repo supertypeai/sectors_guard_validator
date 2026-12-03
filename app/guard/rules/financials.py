@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from statistics import mean
+from statistics import mean, median
 
 from ...core.severity import FAIL, INFO, WARN
 from ..core import Load, Rule, Setting
@@ -39,6 +39,9 @@ ISLAMIC = frozenset({"BANK.JK", "BRIS.JK", "BSIM.JK", "PNBS.JK", "BTPS.JK"})
 BANKS = Load("idx_company_profile", "symbol", filters=(("eq", "sub_sector_id", 19),))
 # insurance, financing, holding and investment companies: earnings above revenue is normal for them
 NON_OPERATING = Load("idx_company_profile", "symbol", filters=(("in_", "sub_sector_id", (4, 20, 21)),))
+# insurance, banks, financing, holding and investment, investment services
+FINANCIAL = Load("idx_company_profile", "symbol,sub_sector_id", filters=(("in_", "sub_sector_id", (4, 19, 20, 21, 22)),))
+INVESTMENT_SUB_SECTORS = (21, 22)
 
 
 def _get(row: dict, src):
@@ -185,10 +188,13 @@ def _deposits(r):
 
 
 def _ebt_options(r):
+    # sources disagree on the sign of tax and minorities, so accept either
     if None in (r["earnings"], r["tax"]):
         return None
-    base = r["earnings"] + r["tax"]
-    return (base, base + r["minorities"]) if r["minorities"] is not None else base
+    bases = (r["earnings"] + r["tax"], r["earnings"] - r["tax"])
+    if r["minorities"] is None:
+        return bases
+    return (*bases, *(b + sign * r["minorities"] for b in bases for sign in (1, -1)))
 
 
 def _div(a, b):
@@ -204,8 +210,39 @@ FCF = ("fcf_identity", identity("FCF vs OCF - |capex|", _same("fcf"),
 BALANCE = recent(("balance_identity", identity("assets vs liabilities + equity", _same("assets"),
                                                calc(lambda l, e: l + e, "liabilities", "equity"),
                                                skip_banks=True, skip=ISLAMIC), WARN, _tol(0.01, 1e8)))
-NEGATIVE_REVENUE = ("negative_revenue", row_rule(lambda r, s: (r["revenue"] or 0) < 0,
-                                                 lambda r, s: f"revenue {r['revenue']:,.0f}"), FAIL, {})
+def _financial(data, sub_sectors=None) -> set:
+    return {p["symbol"] for p in data.get("financial", [])
+            if sub_sectors is None or p.get("sub_sector_id") in sub_sectors}
+
+
+def negative_revenue(rows, data, s):
+    # holding and investment companies report revenue net of investment losses, so it can be below zero
+    skip = _financial(data, INVESTMENT_SUB_SECTORS)
+    for r in rows:
+        if r["symbol"] not in skip and (r["revenue"] or 0) < 0:
+            yield hit(f"{r['symbol']} {r['period']}: revenue {r['revenue']:,.0f}", symbol=r["symbol"],
+                      period=r["period"])
+
+
+def capex_scale(rows, data, s):
+    # financials' OCF is mostly loan and deposit flows; elsewhere a tiny capex is only a units slip
+    # when it is also far below the company's own capex in other periods
+    skip = _financial(data)
+    for sym, rs in group(rows).items():
+        if sym in skip:
+            continue
+        for r in rs:
+            if None in (r["ocf"], r["capex"]) or r["capex"] == 0 or abs(r["ocf"]) <= s["min_ocf"] \
+                    or abs(r["capex"]) >= abs(r["ocf"]) / s["factor"]:
+                continue
+            others = [abs(o["capex"]) for o in rs if o is not r and o["capex"]]
+            if others and median(others) >= abs(r["capex"]) * s["own_factor"]:
+                yield hit(f"{sym} {r['period']}: |capex| {abs(r['capex']):,.0f} < |OCF| {abs(r['ocf']):,.0f} / "
+                          f"{s['factor']:g} and {median(others) / abs(r['capex']):,.0f}x below its usual "
+                          f"{median(others):,.0f}", symbol=sym, period=r["period"])
+
+
+NEGATIVE_REVENUE = ("negative_revenue", negative_revenue, FAIL, {})
 IDENTITIES = [
     ("net_cash_flow_identity", identity("net cash flow vs CFO + CFI + CFF", _same("ncf"),
                                         calc(lambda o, i, f: o + i + f, "ocf", "cfi", "cff")), WARN, _tol(0.05, 1e9)),
@@ -222,7 +259,8 @@ NCF_MISSING = ("net_cash_flow_missing",
 def revenue_above_earnings(rows, data, s):
     skip = {p["symbol"] for p in data.get("non_operating", [])}
     for r in rows:
-        if r["symbol"] not in skip and None not in (r["revenue"], r["earnings"]) and r["revenue"] <= r["earnings"]:
+        # revenue at or below zero is negative_revenue's finding
+        if r["symbol"] not in skip and None not in (r["revenue"], r["earnings"]) and 0 < r["revenue"] <= r["earnings"]:
             yield hit(f"{r['symbol']} {r['period']}: revenue {r['revenue']:,.0f} <= earnings {r['earnings']:,.0f}",
                       symbol=r["symbol"], period=r["period"])
 
@@ -240,10 +278,8 @@ RATIOS = [
     ratio_spec("coverage", "coverage", calc(lambda a, g: _div(abs(a), g), "allowance", "gross_loan"), 0.0, 0.5),
 ]
 SIGN_SCALE = [
-    ("capex_scale", row_rule(lambda r, s: None not in (r["ocf"], r["capex"]) and r["capex"] != 0
-                             and abs(r["ocf"]) > s["min_ocf"] and abs(r["capex"]) < abs(r["ocf"]) / s["factor"],
-                             lambda r, s: f"|capex| {abs(r['capex']):,.0f} < |OCF| {abs(r['ocf']):,.0f} / {s['factor']:g}"),
-     FAIL, {"min_ocf": Setting(1e11, 0.0, 1e15), "factor": Setting(1000.0, 10.0, 1e6)}),
+    ("capex_scale", capex_scale, FAIL, {"min_ocf": Setting(1e11, 0.0, 1e15), "factor": Setting(1000.0, 10.0, 1e6),
+                                        "own_factor": Setting(200.0, 10.0, 1e6)}),
     NEGATIVE_REVENUE,
     ("negative_debt", row_rule(lambda r, s: (r["debt"] or 0) < 0, lambda r, s: f"total debt {r['debt']:,.0f}"),
      FAIL, {}),
@@ -299,7 +335,7 @@ def _bind(find, source):
 
 
 def build(source: tuple, specs: list, prefix: str = "") -> tuple:
-    loads = {"rows": source[0], "banks": BANKS, "non_operating": NON_OPERATING}
+    loads = {"rows": source[0], "banks": BANKS, "non_operating": NON_OPERATING, "financial": FINANCIAL}
     return tuple(Rule(f"{prefix}{name}", loads, _bind(find, source), sev, settings)
                  for name, find, sev, settings in specs)
 
