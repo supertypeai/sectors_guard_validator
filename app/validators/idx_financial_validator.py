@@ -18,6 +18,8 @@ from ..core.severity import FAIL, from_legacy
 from ..database.connection import get_supabase_client
 
 EMPTY_OK_TABLES = {"idx_upcoming_dividend", "idx_stock_split", "idx_agm"}
+# Read a subset even without a date filter: top 50 by market cap, newest 600 filings
+PARTIAL_READS = {"sgx_company_report", "idx_filings"}
 
 
 def _as_list(raw) -> Optional[list]:
@@ -200,6 +202,7 @@ class IDXFinancialValidator(DataValidator):
                     "start_date": applied_start,
                     "end_date": applied_end
                 } if applied_start or applied_end else None,
+                "full_scan": not (applied_start or applied_end) and table_name not in PARTIAL_READS,
                 "settings": self.settings.used,
             }
             
