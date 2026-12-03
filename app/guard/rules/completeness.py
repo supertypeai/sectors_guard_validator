@@ -131,14 +131,17 @@ def load_shrink(table: str, months: int):
     return find
 
 
+def market_caps(rows) -> dict:
+    """Latest non-NULL market cap per symbol; the newest idx_daily_data row gets its cap a day later."""
+    return {r["symbol"]: m for r in sorted(rows, key=lambda r: str(r["date"])) if (m := num(r["market_cap"]))}
+
+
 def large_missing(table: str, months: int):
     def find(data, ctx, s):
         by, _ = _periods(data, ctx, s, months)
         if not by:
             return
-        cur = max(by)
-        rows = sorted(data["caps"], key=lambda r: str(r["date"]))
-        caps = {r["symbol"]: m for r in rows if (m := num(r["market_cap"]))}
+        cur, caps = max(by), market_caps(data["caps"])
         for sym in sorted(caps, key=caps.get, reverse=True)[:s["top_n"]]:
             if sym not in by[cur]:
                 yield hit(f"{sym}: top-{s['top_n']} stock has no {table} row for {cur}",
