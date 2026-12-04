@@ -11,7 +11,8 @@ from .common import day, group, hit, num
 
 IDX_DAILY = Load("idx_daily_data", "symbol,date,volume", "date", days=45, sweep_days=400)
 SGX_DAILY = Load("sgx_daily_data", "symbol,date,close", "date", days=45, sweep_days=400)
-SGX_NONPOSITIVE = Load("sgx_daily_data", "symbol,date,close", filters=(("lte", "close", 0),), empty_ok=True)
+# SGX stores close 0 on no-trade days by design, so only a negative close is wrong
+SGX_NEGATIVE = Load("sgx_daily_data", "symbol,date,close", filters=(("lt", "close", 0),), empty_ok=True)
 SUSPENSIONS = Load("idx_suspension", "symbol,suspension_date", empty_ok=True)
 SPLITS = Load("sgx_stock_split", "symbol,date", empty_ok=True)
 SGX_LISTING = Load("sgx_companies", "symbol,is_active,is_suspended")
@@ -26,7 +27,7 @@ def _delisted(data, latest) -> set:
 def close_positive(data, ctx, s):
     for sym, rs in group(data["prices"]).items():
         dates = sorted(str(r["date"]) for r in rs)
-        yield hit(f"{sym}: {len(dates)} closes <= 0 between {dates[0]} and {dates[-1]}", symbol=sym)
+        yield hit(f"{sym}: {len(dates)} negative closes between {dates[0]} and {dates[-1]}", symbol=sym)
 
 
 def extreme_move(data, ctx, s):
@@ -115,7 +116,7 @@ def untraded(data, ctx, s):
 
 GAP = {"max_gap_days": Setting(5, 1, 60)}
 SGX_RULES = (
-    Rule("close_positive", {"prices": SGX_NONPOSITIVE}, close_positive, FAIL),
+    Rule("close_positive", {"prices": SGX_NEGATIVE}, close_positive, FAIL),
     Rule("extreme_move", {"prices": SGX_DAILY, "splits": SPLITS}, extreme_move, WARN,
          {"lookback_rows": Setting(5, 1, 20), "up_ratio": Setting(6.0, 1.5, 100.0),
           "down_ratio": Setting(0.17, 0.001, 0.9), "tick_max": Setting(0.005, 0.0, 1.0)}),
