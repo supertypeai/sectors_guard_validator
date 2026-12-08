@@ -21,6 +21,7 @@ DEFECTS = (
 # prose, where line breaks and spacing are the author's; the label checks skip these columns and JSON keys
 FREE_TEXT = frozenset({"address", "agm_place", "qa", "body", "summary", "remarks_text", "relationship_text",
                        "deemed_interest_text", "evidence", "reason", "context"})
+TITLES = frozenset({"title"})
 SYMBOL_COLUMNS = ("symbol", "supplier_ticker")
 KEY_AS = {"recording_date": "date", "agm_date": "date"}
 
@@ -129,23 +130,31 @@ def _sample(found: list, n: int = 3) -> str:
     return ", ".join(f"{p + '=' if p else ''}{t!r}" for p, t in found[:n])
 
 
-def _per_cell(data, flag):
+def _per_cell(data, flag, cols=lambda col: True):
     """One hit per (table, row key, column): the rows sharing a key are pooled so a finding stays one fingerprint."""
     pooled = defaultdict(list)
     for src, r, col, found in _cells(data):
-        pooled[(src.table, _key(src, r), col)] += [(p, t, kind) for p, t in found for kind in flag(t)]
+        if cols(col):
+            pooled[(src.table, _key(src, r), col)] += [(p, t, kind) for p, t in found for kind in flag(t)]
     for (table, key, col), bad in pooled.items():
         if bad:
             who = " ".join(str(v) for _, v in key)
             yield f"{who} {table}.{col}", bad, hit("", table=table, field=col, **dict(key))
 
 
-def whitespace(data, ctx, s):
-    for where, bad, h in _per_cell(data, lambda t: [name for name, test in DEFECTS if test(t)]):
-        values = sorted({(p, t) for p, t, _ in bad})
-        kinds = "; ".join(f"{n} {k}" for k, n in Counter(k for *_, k in bad).items())
-        yield {**h, "message": f"{where}: {len(values)} values with stray whitespace ({kinds}), "
-                               f"e.g. {_sample(values)}"}
+def _defects(t: str) -> list:
+    return [name for name, test in DEFECTS if test(t)]
+
+
+def whitespace(titles: bool):
+    """titles=True reads only display titles, where browsers collapse the whitespace; the rest are labels."""
+    def find(data, ctx, s):
+        for where, bad, h in _per_cell(data, _defects, lambda col: (col in TITLES) == titles):
+            values = sorted({(p, t) for p, t, _ in bad})
+            kinds = "; ".join(f"{n} {k}" for k, n in Counter(k for *_, k in bad).items())
+            yield {**h, "message": f"{where}: {len(values)} values with stray whitespace ({kinds}), "
+                                   f"e.g. {_sample(values)}"}
+    return find
 
 
 def double_space(data, ctx, s):
@@ -174,7 +183,8 @@ def label_drift(data, ctx, s):
 
 
 RULES = (
-    Rule("text_whitespace", LOADS, whitespace, WARN, tables=TABLES),
+    Rule("text_whitespace", LOADS, whitespace(titles=False), WARN, tables=TABLES),
+    Rule("title_whitespace", LOADS, whitespace(titles=True), INFO, tables=TABLES),
     Rule("text_double_space", LOADS, double_space, INFO, tables=TABLES),
     Rule("label_drift", {t: LOADS[t] for t in PERIODIC}, label_drift, WARN, tables=PERIODIC),
 )
