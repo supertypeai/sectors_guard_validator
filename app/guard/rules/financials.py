@@ -335,6 +335,14 @@ def _bind(find, source):
     return lambda data, ctx, s: find(rows_of(source, data, ctx), data, s)
 
 
+def yahoo_fcf_shown(data, ctx, s):
+    # the site takes FCF from manual input or sheets first, so a Yahoo row behind them is never shown
+    covered = {(r["symbol"], r["period"]) for n in ("sheets", "manual")
+               for r in rows_of(RAW[n], data, ctx, n) if r["fcf"] is not None}
+    rows = [r for r in rows_of(YAHOO_ANNUAL, data, ctx, "yahoo") if (r["symbol"], r["period"]) not in covered]
+    return FCF[1](rows, data, s)
+
+
 def build(source: tuple, specs: list, prefix: str = "") -> tuple:
     loads = {"rows": source[0], "banks": BANKS, "non_operating": NON_OPERATING, "financial": FINANCIAL}
     return tuple(Rule(f"{prefix}{name}", loads, _bind(find, source), sev, settings)
@@ -351,7 +359,8 @@ ANNUAL_RULES = build(COMBINE_ANNUAL, core_specs(extreme_change(75.0, 2.0, 2, yea
 QUARTERLY_RULES = build(COMBINE_QUARTER, core_specs(extreme_change(100.0, 2.5, 4)) + [
     ("empty_latest", empty_latest, FAIL, {}), ("balance_missing", balance_missing, FAIL, {})])
 SOURCE_RULES = (
-    *build(YAHOO_ANNUAL, [(*FCF[:2], WARN, FCF[3]), BALANCE], "yahoo:"),
+    Rule("yahoo:fcf_identity", {**RAW_LOADS, "banks": BANKS}, yahoo_fcf_shown, WARN, FCF[3]),
+    *build(YAHOO_ANNUAL, [BALANCE], "yahoo:"),
     *build(SHEETS_ANNUAL, [FCF, BALANCE], "sheets:"),
     *build(MANUAL_ANNUAL, [FCF, BALANCE], "manual:"),
     Rule("cross_source_scale", RAW_LOADS, cross_source("scale"), FAIL, CROSS_SETTINGS, RAW_TABLES),

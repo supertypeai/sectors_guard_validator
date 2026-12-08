@@ -20,7 +20,7 @@ TARGETS = {t.name: t for t in (
            "SGX stock-page close, market cap and beta match their sources"),
     Target("sgx_dividends", 2, OWNER, (11,), sgx.DIVIDEND_RULES, "SGX dividends are complete, current and plausible"),
     Target("sgx_loads", 3, OWNER, (11,), sgx.LOAD_RULES, "SGX feeds keep landing on their cadence"),
-    Target("idx_trading", 1, OWNER, (22,), market.IDX_RULES, "No IDX price gaps; untraded stocks are suspended"),
+    Target("idx_trading", 1, OWNER, (22,), market.IDX_RULES, "No IDX price gaps or unadjusted jumps; untraded stocks are suspended"),
     Target("filings", 2, OWNER, (7,), filings.RULES, "Filing prices sit within the day's trading range"),
     Target("dividends", 2, OWNER, (6,), completeness.DIVIDEND_RULES, "Dividends land and yields are sane",
            weekdays=(1,)),
