@@ -51,6 +51,12 @@ def test_double_space_is_inner_only_and_ignores_free_text_columns():
     assert "sgx_filings" not in json.dumps(run("text_whitespace", data))
 
 
+def test_title_whitespace_is_reported_by_the_info_rule_not_the_label_rule():
+    data = {"sgx_analyst_report": [{"symbol": "AAA.SI", "date": "2026-01-01", "title": "Update ", "analyst": "Ann "}]}
+    assert [f["field"] for f in run("text_whitespace", data)] == ["analyst"]
+    assert [f["field"] for f in run("title_whitespace", data)] == ["title"]
+
+
 def test_label_drift_catches_food_vs_food_space_and_case_changes_across_years():
     data = {"idx_manual_input": [manual(2023, "Food"), manual(2024, "Food "), manual(2025, "Food ")]}
     found = run("label_drift", data)
