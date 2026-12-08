@@ -1,6 +1,7 @@
 from calendar import monthrange
 from datetime import date, datetime, timezone
 
+from ..core.fetch import fetch_table
 from ..database.connection import get_supabase_client
 
 import json
@@ -16,9 +17,6 @@ PERIODIC_COLUMNS = (
     "symbol,date,period,financial_year,"
     "income_statement,balance_sheet,cash_flow,source_url"
 )
-
-# Supabase REST returns at most this many rows per request
-PAGE_SIZE = 1000
 
 PERIODS = ["H1", "H2"]
 
@@ -457,7 +455,10 @@ def find_negative_revenue(rows: list[dict]) -> list[dict]:
     return problems
 
 
-def find_half_year_ratio_outliers(pairs: list[tuple[dict, dict]]) -> list[dict]:
+def find_half_year_ratio_outliers(
+    pairs: list[tuple[dict, dict]],
+    annual_by_key: dict[tuple[str, str], dict] | None = None,
+) -> list[dict]:
     problems = []
 
     for first_half, second_half in pairs:
@@ -468,6 +469,12 @@ def find_half_year_ratio_outliers(pairs: list[tuple[dict, dict]]) -> list[dict]:
             continue
 
         ratio = second_revenue / first_revenue
+        annual = (annual_by_key or {}).get((second_half["symbol"], second_half["date"])) or {}
+        annual_revenue = annual.get(ANNUAL_FIELDS["total_revenue"])
+
+        # Seasonal or lumpy revenue is real when the halves add up to the annual figure
+        if annual_revenue and get_gap(first_revenue + second_revenue, annual_revenue) <= MAX_ANNUAL_GAP:
+            continue
 
         if not 1 / MAX_HALF_YEAR_RATIO <= ratio <= MAX_HALF_YEAR_RATIO:
             problems.append(
@@ -681,25 +688,10 @@ class SgxPeriodicGuardValidator:
         self.supabase = get_supabase_client()
         self.anomalies = []
         self.rows = None
+        self.annual_by_key = None
 
     def fetch_all(self, table: str, columns: str) -> list[dict]:
-        rows = []
-        offset = 0
-
-        while True:
-            response = (
-                self.supabase.table(table)
-                .select(columns)
-                .range(offset, offset + PAGE_SIZE - 1)
-                .execute()
-            )
-            page = response.data or []
-            rows.extend(page)
-
-            if len(page) < PAGE_SIZE:
-                return rows
-
-            offset += PAGE_SIZE
+        return fetch_table(lambda: self.supabase.table(table).select(columns), table)
 
     def get_periodic_rows(self) -> list[dict]:
         # Every group reads the same rows, fetched once per run
@@ -709,12 +701,13 @@ class SgxPeriodicGuardValidator:
         return self.rows
 
     def get_annual_by_key(self) -> dict[tuple[str, str], dict]:
-        annual_rows = self.fetch_all(ANNUAL_TABLE, "symbol,date,income_stmt_metrics")
+        if self.annual_by_key is None:
+            self.annual_by_key = {
+                (row["symbol"], row["date"]): parse_metrics(row.get("income_stmt_metrics"))
+                for row in self.fetch_all(ANNUAL_TABLE, "symbol,date,income_stmt_metrics")
+            }
 
-        return {
-            (row["symbol"], row["date"]): parse_metrics(row.get("income_stmt_metrics"))
-            for row in annual_rows
-        }
+        return self.annual_by_key
 
     def get_top_symbols(self) -> list[str]:
         response = (
@@ -793,7 +786,7 @@ class SgxPeriodicGuardValidator:
         rows_by_key = get_rows_by_key(labelled_rows)
         pairs = pair_halves(labelled_rows, rows_by_key)
 
-        self.report("h2_vs_h1_revenue", find_half_year_ratio_outliers(pairs))
+        self.report("h2_vs_h1_revenue", find_half_year_ratio_outliers(pairs, self.get_annual_by_key()))
 
     def check_annual(self) -> None:
         labelled_rows = get_labelled_rows(self.get_periodic_rows())
@@ -847,6 +840,7 @@ class SgxPeriodicGuardValidator:
     async def validate(self) -> dict:
         self.anomalies = []
         self.rows = None
+        self.annual_by_key = None
 
         for group in self.GROUPS:
             # One broken group is reported and the others still run

@@ -8,6 +8,7 @@ from app.guard.core import RunContext
 from app.guard.rules import completeness as comp
 from app.guard.rules import filings, market, sgx, stock_page, text
 from app.guard.rules import financials as fin
+from app.validators import sgx_periodic_guard_validator as sgx_periodic
 from app.validators.idx_financial_validator import IDXFinancialValidator
 
 def found(check, data, ctx=None):
@@ -126,6 +127,22 @@ def test_sgx_trailing_gap_skips_inactive_or_suspended_listings():
     assert [h["symbol"] for h in found(check, data)] == ["A.SI"]
     off = [{"symbol": "A.SI", "is_active": True, "is_suspended": True}]
     assert not found(check, {**data, "listing": off})
+
+
+def test_sgx_price_gap_skips_inactive_listings_entirely():
+    hole = {date(2026, 10, 1) + timedelta(days=i) for i in range(11)}
+    data = {"prices": prices("A.SI", date(2026, 9, 1), date(2026, 10, 30), hole), "listing": []}
+    check = rule(market.SGX_RULES, "price_gap")
+    assert found(check, data)
+    assert not found(check, {**data, "listing": [{"symbol": "A.SI", "is_active": False, "is_suspended": False}]})
+
+
+@pytest.mark.parametrize("ratio_value,fire", [(0.3, False), (2.4, False), (0.2, True), (2.6, True)])
+def test_ldr_band_allows_wholesale_funded_banks(ratio_value, fire):
+    _, find, _, settings = next(r for r in fin.RATIOS if r[0] == "ldr")
+    r = row(gross_loan=ratio_value * 100e9, deposit=100e9)
+    hits = list(find([r], {"banks": [{"symbol": "AAAA.JK"}]}, {n: st.default for n, st in settings.items()}))
+    assert bool(hits) is fire
 
 
 def test_idx_trading_rules_skip_delisted_companies():
@@ -298,6 +315,23 @@ def test_high_low_windows_skip_their_first_day_and_all_time():
     assert IDXFinancialValidator._window_issues(values, daily, today, 1e-6) == []
     assert IDXFinancialValidator._window_issues({**values, "90d_high": 3900.0}, daily, today, 1e-6) == [
         "90d_high 3900.0 < daily max 90d 3930.0"]
+
+
+def test_sgx_h2_vs_h1_skips_seasonal_halves_that_add_up_to_the_annual():
+    h1 = {"symbol": "A.SI", "date": "2026-06-30", "period": "H1", "income_statement": {"total_revenue": 100.0}}
+    h2 = {"symbol": "A.SI", "date": "2026-12-31", "period": "H2", "income_statement": {"total_revenue": 300.0}}
+    assert sgx_periodic.find_half_year_ratio_outliers([(h1, h2)])
+    assert not sgx_periodic.find_half_year_ratio_outliers([(h1, h2)], {("A.SI", "2026-12-31"): {"total_revenue": 400.0}})
+    assert sgx_periodic.find_half_year_ratio_outliers([(h1, h2)], {("A.SI", "2026-12-31"): {"total_revenue": 900.0}})
+
+
+def test_high_low_windows_ignore_no_trade_days():
+    today = pd.Timestamp("2026-12-03")
+    daily = pd.DataFrame({"date": pd.to_datetime(["2026-10-28", "2026-11-02", "2026-12-02"]),
+                          "close": [0.0, 5312.0, 5312.0], "volume": [0, 0, 100]})
+    values = {"90d_high": 5312.0, "90d_low": 5312.0}
+    assert IDXFinancialValidator._window_issues(values, daily, today, 1e-6) == []
+    assert IDXFinancialValidator._window_issues(values, daily.assign(volume=0), today, 1e-6) == []
 
 
 def test_news_allows_one_subsector_per_ticker():

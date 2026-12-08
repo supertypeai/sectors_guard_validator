@@ -150,6 +150,8 @@ def settled(runs: list[dict]) -> dict | None:
 def problems(w: dict, runs: list[dict] | None, now: datetime, grace: timedelta) -> list[list[str]]:
     if w["state"] is None or runs is None:
         return [["not_found", "workflow not found or repo not readable"]]
+    if w["state"] == "archived":
+        return []
     if w["state"] != "active":
         return [["disabled", f"workflow is {w['state']}"]]
     out = []
@@ -221,7 +223,8 @@ def snapshot(now: datetime, s: dict) -> dict | None:
 
 class GitHubActions(Check):
     name = "github_actions"
-    SETTINGS = {"grace_minutes": Setting(960, 0, 2880), "lookback_runs": Setting(10, 1, 100),
+    # GitHub starts scheduled runs up to ~24 h late or drops slots
+    SETTINGS = {"grace_minutes": Setting(1500, 0, 2880), "lookback_runs": Setting(10, 1, 100),
                 "exclude": Setting(NOT_INGESTION),
                 "recipients": Setting("", emails=True, help="Send alerts to these emails. Empty = shared list")}
 
