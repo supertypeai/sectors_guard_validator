@@ -103,6 +103,28 @@ def test_cross_source_scale_compares_raw_sources_and_skips_currency_gaps():
     assert not hits(1e12, 1e9, "USD") and not hits(1.6e13, 1e9)
 
 
+def test_yahoo_fcf_identity_skips_years_the_site_takes_from_sheets_or_manual_input():
+    check = rule(fin.SOURCE_RULES, "yahoo:fcf_identity")
+    yahoo = [{"symbol": "AAAA.JK", "date": f"{y}-12-31", "free_cash_flow": 100e9,
+              "net_operating_cash_flow": 300e9, "capital_expenditure": -150e9} for y in (2023, 2024, 2025)]
+    sheets = [{"symbol": "AAAA.JK", "date": "2024-12-31", "currency": "IDR",
+               "cash_flow_metrics": {"free_cash_flow": 150e9}}]
+    manual = [{"symbol": "AAAA.JK", "financial_year": 2025, "cash_flow_metrics": {"free_cash_flow": 150e9}}]
+    hits = found(check, {"yahoo": yahoo, "sheets": sheets, "manual": manual, "banks": []})
+    assert [h["period"] for h in hits] == ["2023"]
+
+
+def test_idx_extreme_move_flags_a_one_day_jump_beyond_the_price_limit_and_names_the_split():
+    check = rule(market.IDX_RULES, "extreme_move")
+    closes = [("2026-11-20", 12800), ("2026-11-21", 12900), ("2026-11-24", 615), ("2026-11-25", 640)]
+    rows = [{"symbol": "RDTX.JK", "date": d, "close": c} for d, c in closes]
+    split = [{"symbol": "RDTX.JK", "date": "2026-11-24"}]
+    hits = found(check, {"prices": rows, "splits": split})
+    assert [h["date"] for h in hits] == ["2026-11-24"] and "may be unadjusted" in hits[0]["message"]
+    daily_limit = [{"symbol": "A.JK", "date": d, "close": c} for d, c in (("2026-11-20", 100), ("2026-11-21", 135))]
+    assert not found(check, {"prices": daily_limit, "splits": []})
+
+
 def prices(sym, start, end, skip=()):
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     return [{"symbol": sym, "date": d.isoformat(), "close": 1.0, "volume": 1} for d in days

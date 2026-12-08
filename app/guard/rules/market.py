@@ -14,7 +14,9 @@ SGX_DAILY = Load("sgx_daily_data", "symbol,date,close", "date", days=45, sweep_d
 # SGX stores close 0 on no-trade days by design, so only a negative close is wrong
 SGX_NEGATIVE = Load("sgx_daily_data", "symbol,date,close", filters=(("lt", "close", 0),), empty_ok=True)
 SUSPENSIONS = Load("idx_suspension", "symbol,suspension_date", empty_ok=True)
+IDX_CLOSES = Load("idx_daily_data", "symbol,date,close", "date", days=45, sweep_days=400)
 SPLITS = Load("sgx_stock_split", "symbol,date", empty_ok=True)
+IDX_SPLITS = Load("idx_stock_split", "symbol,date", empty_ok=True)
 SGX_LISTING = Load("sgx_companies", "symbol,is_active,is_suspended")
 UNIVERSE = Load("idx_company_report", "symbol")
 PROFILES = Load("idx_company_profile", "symbol,delisting_date")
@@ -130,4 +132,8 @@ IDX_RULES = (
          gaps("IDX"), FAIL, GAP),
     Rule("untraded_not_suspended", {"prices": IDX_DAILY, "suspensions": SUSPENSIONS, "profiles": PROFILES}, untraded, WARN,
          {"max_trading_days": Setting(5, 1, 60)}),
+    # IDX caps a day's move at 35%, so a bigger one-day jump is an unadjusted split, bonus or rights issue
+    Rule("extreme_move", {"prices": IDX_CLOSES, "splits": IDX_SPLITS}, extreme_move, WARN,
+         {"lookback_rows": Setting(1, 1, 20), "up_ratio": Setting(1.6, 1.1, 100.0),
+          "down_ratio": Setting(0.6, 0.001, 0.95), "tick_max": Setting(0.0, 0.0, 1000.0)}),
 )
