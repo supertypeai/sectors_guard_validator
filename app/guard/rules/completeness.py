@@ -199,7 +199,8 @@ DIVIDEND_RULES = (
     Rule("original_min", {"dividends": DIVIDENDS}, original_min, WARN),
     Rule("prior_year_yield_null", {"dividends": DIVIDENDS}, prior_year_yield_null, FAIL,
          {"grace_days": Setting(10, 0, 60)}),
-    Rule("regular_payer_missing", {"dividends": DIVIDENDS}, regular_payer_missing, WARN,
+    # Often a genuine no-dividend year, so a lead to check rather than a defect
+    Rule("regular_payer_missing", {"dividends": DIVIDENDS}, regular_payer_missing, INFO,
          {"years": Setting(3, 2, 10), "grace_days": Setting(45, 0, 180)}),
 )
 CADENCE_RULES = (

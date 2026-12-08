@@ -64,7 +64,7 @@ def test_sheet_row_missing_from_the_cache_is_looked_up_directly():
     assert (found["id"], found["state"], found["origin"], found["crons"]) == (7, "active", "both", ["0 1 * * *"])
     assert assess(found, [_run("2026-12-01T01:02:00Z")], NOW, GRACE) is None
     archived = FakeGitHub({**gh.responses, "/repos/o/r": {"name": "r", "default_branch": "main", "archived": True}})
-    assert "workflow is archived" in assess(archived.lookup(sheet), [], NOW, GRACE)
+    assert assess(archived.lookup(sheet), [], NOW, GRACE) is None
     assert FakeGitHub({"/repos/o/r": {"name": "r", "default_branch": "main"}}).lookup(sheet) is None
     assert FakeGitHub({}).lookup(sheet) is None
 

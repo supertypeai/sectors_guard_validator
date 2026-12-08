@@ -267,7 +267,8 @@ def revenue_above_earnings(rows, data, s):
 
 REVENUE_ABOVE_EARNINGS = recent(("revenue_above_earnings", revenue_above_earnings, WARN, {}))
 RATIOS = [
-    ratio_spec("ldr", "LDR", calc(_div, "gross_loan", "deposit"), 0.4, 1.3),
+    # Wholesale-funded and digital banks run well above 1.3 (AMAR 2.36, BMAS 2.15)
+    ratio_spec("ldr", "LDR", calc(_div, "gross_loan", "deposit"), 0.3, 2.5),
     ratio_spec("casa", "CASA", calc(lambda c, s_, t: _div(c + s_, c + s_ + t), "ca", "sa", "td"), 0.0, 1.0),
     ratio_spec("car", "CAR", lambda r: _div(r.get("capital"), r.get("rwa")) if r.get("capital") is not None else None,
                0.1, 10.0),

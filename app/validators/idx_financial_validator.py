@@ -2792,6 +2792,10 @@ class IDXFinancialValidator(DataValidator):
         the writer reads yfinance's corporate-action-adjusted history, idx_daily_data holds raw IDX prices."""
         windows = {"90d": today - pd.Timedelta(days=89), "52w": today - pd.Timedelta(weeks=52) + pd.Timedelta(days=1),
                    "ytd": pd.Timestamp(today.year, 1, 1)}
+        # No-trade days (suspensions) carry a carried-over or zero close, not a traded price
+        daily = daily[daily['close'] > 0]
+        if 'volume' in daily.columns:
+            daily = daily[pd.to_numeric(daily['volume'], errors='coerce').fillna(0) > 0]
         issues = []
         for name, start in windows.items():
             closes = daily.loc[(daily['date'] >= start) & (daily['date'] <= today), 'close']

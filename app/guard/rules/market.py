@@ -77,9 +77,12 @@ def gaps(market: str):
             return
         cal, first, latest = TradingCalendar.for_market(market), all_days[0], all_days[-1]
         susp, by = group(data.get("suspensions", ())), group(data["prices"])
-        off = {c["symbol"] for c in data.get("listing", ()) if not c["is_active"] or c["is_suspended"]} \
+        inactive = {c["symbol"] for c in data.get("listing", ()) if not c["is_active"]}
+        off = inactive | {c["symbol"] for c in data.get("listing", ()) if c["is_suspended"]} \
             | _delisted(data, latest)
         for sym in sorted(set(by) | {u["symbol"] for u in data.get("universe", ())}):
+            if sym in inactive:
+                continue
             dates, traded = _days(by.get(sym, ())), _traded(by.get(sym, ()))
             if not dates:
                 if not suspended(susp.get(sym, ()), None, latest):
