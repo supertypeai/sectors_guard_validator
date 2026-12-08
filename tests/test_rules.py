@@ -140,7 +140,7 @@ def test_idx_trading_rules_skip_delisted_companies():
 
 
 def test_close_positive_groups_by_symbol():
-    rows = [{"symbol": "X.SI", "date": d, "close": 0} for d in ("2026-01-02", "2026-01-05")]
+    rows = [{"symbol": "X.SI", "date": d, "close": -1} for d in ("2026-01-02", "2026-01-05")]
     assert [h["symbol"] for h in found(market.SGX_RULES[0], {"prices": rows})] == ["X.SI"]
 
 
