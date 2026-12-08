@@ -4,7 +4,7 @@ from . import lineage
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .github_actions import GitHubActions
-from .rules import completeness, filings, financials, market, sgx, stock_page, text
+from .rules import completeness, filings, financials, market, sgx, stock_page, text, text_quality
 
 OWNER = "data-pipeline"
 
@@ -29,6 +29,8 @@ TARGETS = {t.name: t for t in (
     Target("reporting_cadence", 3, OWNER, (6,), completeness.CADENCE_RULES, "Every company files its next quarter",
            weekdays=(0,)),
     Target("company_text", 2, OWNER, (6,), text.RULES, "Profile text uses the standard vocabulary", weekdays=(0,)),
+    Target("text_quality", 3, OWNER, (6,), text_quality.RULES,
+           "Labels carry no stray whitespace and keep one spelling across years", weekdays=(0,)),
     Target("derived_freshness", 2, OWNER, (5,), (
         FreshVsSource("idx_calc_metrics_daily", "latest_close_date", "idx_daily_data"),
         FreshVsSource("idx_company_report", "latest_close_date", "idx_daily_data"),
@@ -89,6 +91,8 @@ def writers_for(target: str, check: str | None = None, key: dict | None = None) 
     if target == GitHubActions.name:
         parts = str((key or {}).get("id") or "").split("/")
         return [lineage.gh(parts[1], parts[2])] if len(parts) == 3 else []
+    if table := (key or {}).get("table"):
+        return lineage.writers((table,))
     return lineage.writers(tables_for(target, check) or (check or target,))
 
 

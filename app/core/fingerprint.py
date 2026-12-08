@@ -8,7 +8,7 @@ import pandas as pd
 from .severity import from_legacy
 
 KEY_FIELDS = ("symbol", "ticker", "record_id", "older_record_id", "record_ids", "rpc_function", "function_name", "field",
-              "columns", "id", "sector", "sub_sector", "metric_key")
+              "columns", "id", "sector", "sub_sector", "metric_key", "table")
 PERIOD_FIELDS = ("date", "year", "financial_year", "ex_date", "payment_date", "filing_date",
                  "transaction_date", "timestamp", "actual_date", "first_split_date",
                  "latest_close_date", "target_date", "period")

@@ -50,6 +50,11 @@ ORDER_KEYS = {
     "sgx_news": ("id",),
     "sgx_financials_annual": ("symbol", "financial_year"),
     "sgx_institutional_flow": ("symbol", "date", "investor_type"),
+    "idx_company_customer": ("supplier_ticker", "financial_year", "client_name"),
+    "sgx_analyst_report": ("symbol", "date", "contributor", "title"),
+    "idx_e020": ("symbol", "financial_year"),
+    "idx_cost_of_revenue": ("id",),
+    "sgx_reit_trade_mix": ("symbol", "financial_year", "category", "pct_basis", "basis_segment"),
 }
 
 
