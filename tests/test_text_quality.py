@@ -51,14 +51,25 @@ def test_double_space_is_inner_only_and_ignores_free_text_columns():
     assert "sgx_filings" not in json.dumps(run("text_whitespace", data))
 
 
-def test_label_drift_catches_food_vs_food_space_across_years_and_leaves_case_to_the_info_rule():
+def test_label_drift_catches_food_vs_food_space_and_case_changes_across_years():
     data = {"idx_manual_input": [manual(2023, "Food"), manual(2024, "Food "), manual(2025, "Food ")]}
     found = run("label_drift", data)
     assert {f["field"] for f in found} == {"income_stmt_metrics", "sankey_component"}
     assert "'Food' (2023) vs 'Food ' (2024, 2025)" in found[0]["message"]
-    assert not run("label_case_drift", data)
-    cased = {"idx_manual_input": [manual(2024, "Other Assets"), manual(2025, "Other assets")]}
-    assert not run("label_drift", cased) and len(run("label_case_drift", cased)) == 2
+    cased = {"idx_manual_input": [manual(2023, "Non-Taxi"), manual(2024, "Non-taxi"), manual(2025, "Non-taxi")]}
+    assert len(run("label_drift", cased)) == 2
+    assert not run("label_drift", {"idx_manual_input": [manual(2024, "Food"), manual(2025, "Non-food")]})
+
+
+def test_every_source_key_reaches_the_fingerprint():
+    from app.core.fingerprint import KEY_FIELDS, PERIOD_FIELDS
+    for src in tq.SOURCES:
+        row = {c: f"v-{c}" for c in src.key}
+        assert {k for k, _ in tq._key(src, row)} <= set(KEY_FIELDS) | set(PERIOD_FIELDS), src.table
+    agms = {"idx_agm": [{"symbol": "AAAA.JK", "recording_date": d, "tags": ["x "]}
+                        for d in ("2025-05-01", "2026-05-01")]}
+    found = run("text_whitespace", agms)
+    assert len({to_finding("text_quality", {"type": "text_whitespace", **f})["fingerprint"] for f in found}) == 2
 
 
 def test_label_drift_ignores_variants_that_sit_side_by_side_in_every_period():

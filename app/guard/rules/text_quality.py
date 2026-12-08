@@ -22,6 +22,7 @@ DEFECTS = (
 FREE_TEXT = frozenset({"address", "agm_place", "qa", "body", "summary", "remarks_text", "relationship_text",
                        "deemed_interest_text", "evidence", "reason", "context"})
 SYMBOL_COLUMNS = ("symbol", "supplier_ticker")
+KEY_AS = {"recording_date": "date", "agm_date": "date"}
 
 
 @dataclass(frozen=True)
@@ -37,7 +38,7 @@ class Source:
     @property
     def load(self) -> Load:
         cols = dict.fromkeys((*self.key, *((self.period,) if self.period else ()), *self.labels))
-        return Load(self.table, ",".join(cols), self.date_column, self.days, empty_ok=True)
+        return Load(self.table, ",".join(cols), self.date_column, self.days, scoped=False, empty_ok=True)
 
 
 Y = "financial_year"
@@ -58,6 +59,8 @@ SOURCES = (
            date_column="date", days=120),
     Source("idx_filings", ("title", "tags", "holder_name", "holder_type", "transaction_type"), ("id",)),
     Source("idx_agm", ("agm_place_desc", "tags"), ("symbol", "recording_date")),
+    Source("idx_news", ("title", "tags", "tickers", "sub_sector"), ("id",)),
+    Source("sgx_news", ("title", "tags", "symbols", "sub_sector"), ("id",)),
     Source("sgx_companies", ("name", "short_name", "sector", "sub_sector", "management", "shareholders")),
     Source("sgx_analyst_report", ("contributor", "analyst", "title", "rating", "target_basis"), ("symbol", "date")),
     Source("sgx_filings", ("title", "tags", "holder_name", "holder_type", "transaction_type", "filing_type",
@@ -105,12 +108,8 @@ def strings(value, path: str = "", free: frozenset = FREE_TEXT):
             yield from strings(v, f"{path}[]", free)
 
 
-def spaced(s: str) -> str:
-    return " ".join(s.translate({ord(c): None for c in ZERO_WIDTH}).split())
-
-
 def norm(s: str) -> str:
-    return spaced(s).casefold()
+    return " ".join(s.translate({ord(c): None for c in ZERO_WIDTH}).split()).casefold()
 
 
 def _cells(data):
@@ -123,7 +122,7 @@ def _cells(data):
 
 
 def _key(src: Source, r: dict) -> tuple:
-    return tuple(("symbol" if c in SYMBOL_COLUMNS else c, r.get(c)) for c in src.key)
+    return tuple(("symbol" if c in SYMBOL_COLUMNS else KEY_AS.get(c, c), r.get(c)) for c in src.key)
 
 
 def _sample(found: list, n: int = 3) -> str:
@@ -155,32 +154,27 @@ def double_space(data, ctx, s):
         yield {**h, "message": f"{where}: {len(values)} values with a double space, e.g. {_sample(values)}"}
 
 
-def drift(case: bool):
-    """Same symbol and column, labels equal after normalising but spelled differently in different periods.
-    case=False: they differ only in whitespace. case=True: they differ in letter case too."""
-    def find(data, ctx, s):
-        seen = defaultdict(lambda: defaultdict(set))
-        for src, r, col, found in _cells(data):
-            if not src.period:
-                continue
-            sym = next((r.get(c) for c in src.key if c in SYMBOL_COLUMNS), None)
-            for _, t in found:
-                if n := norm(t) if case else spaced(t):
-                    seen[(src.table, sym, col, n)][t].add(str(r.get(src.period))[:10])
-        for (table, sym, col, n), variants in sorted(seen.items(), key=lambda kv: tuple(map(str, kv[0]))):
-            if case and len({spaced(v) for v in variants}) == 1:
-                continue
-            if len(variants) > 1 and len({frozenset(p) for p in variants.values()}) > 1:
-                shown = " vs ".join(f"{v!r} ({', '.join(sorted(p))})"
-                                    for v, p in sorted(variants.items(), key=lambda kv: min(kv[1])))
-                yield hit(f"{sym} {table}.{col}: one label spelled {len(variants)} ways across periods: {shown}",
-                          table=table, symbol=sym, field=col, metric_key=n)
-    return find
+def label_drift(data, ctx, s):
+    """Same symbol and column, labels equal after trim, casefold and space collapsing but spelled differently in
+    different periods; spellings that sit side by side in every period are left to text_whitespace."""
+    seen = defaultdict(lambda: defaultdict(set))
+    for src, r, col, found in _cells(data):
+        if not src.period:
+            continue
+        sym = next((r.get(c) for c in src.key if c in SYMBOL_COLUMNS), None)
+        for _, t in found:
+            if n := norm(t):
+                seen[(src.table, sym, col, n)][t].add(str(r.get(src.period))[:10])
+    for (table, sym, col, n), variants in sorted(seen.items(), key=lambda kv: tuple(map(str, kv[0]))):
+        if len(variants) > 1 and len({frozenset(p) for p in variants.values()}) > 1:
+            shown = " vs ".join(f"{v!r} ({', '.join(sorted(p))})"
+                                for v, p in sorted(variants.items(), key=lambda kv: min(kv[1])))
+            yield hit(f"{sym} {table}.{col}: one label spelled {len(variants)} ways across periods: {shown}",
+                      table=table, symbol=sym, field=col, metric_key=n)
 
 
 RULES = (
     Rule("text_whitespace", LOADS, whitespace, WARN, tables=TABLES),
     Rule("text_double_space", LOADS, double_space, INFO, tables=TABLES),
-    Rule("label_drift", {t: LOADS[t] for t in PERIODIC}, drift(case=False), WARN, tables=PERIODIC),
-    Rule("label_case_drift", {t: LOADS[t] for t in PERIODIC}, drift(case=True), INFO, tables=PERIODIC),
+    Rule("label_drift", {t: LOADS[t] for t in PERIODIC}, label_drift, WARN, tables=PERIODIC),
 )
