@@ -16,7 +16,7 @@ DAILY = Load("sgx_daily_data", "symbol,date,close,volume,market_cap", "date", da
 PRICES = Load("sgx_daily_data", "symbol,date,close,volume,market_cap", "date", days=45, scoped=False)
 BETA = Load("sgx_beta", "symbol,beta_adj")
 DIVIDENDS = Load("sgx_dividend", "symbol,date,dividend", "date", days=800, scoped=False)
-YAHOO = Load("sgx_companies", "symbol,historical_dividends")
+YAHOO = Load("sgx_companies", "symbol,is_active,historical_dividends")
 
 
 def _report_date(r) -> str | None:
@@ -133,6 +133,8 @@ def official_missing(data, ctx, s):
     official = {sym: [d for x in rs if (d := day(x["date"]))] for sym, rs in group(data["dividends"]).items()}
     since = ctx.today - timedelta(days=s["days"])
     for r in data["yahoo"]:
+        if not r["is_active"]:
+            continue
         have = official.get(r["symbol"], [])
         missing = sorted({d for d, b in _payments(r.get("historical_dividends")) if since < d <= ctx.today
                           and num(b.get("total")) and not any(abs((d - o).days) <= 7 for o in have)})

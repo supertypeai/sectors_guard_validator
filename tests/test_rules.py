@@ -10,6 +10,7 @@ from app.guard.rules import filings, market, sgx, stock_page, text
 from app.guard.rules import financials as fin
 from app.validators import sgx_periodic_guard_validator as sgx_periodic
 from app.validators.idx_financial_validator import IDXFinancialValidator
+from tests.fakes import FakeDB
 
 def found(check, data, ctx=None):
     ctx = ctx or RunContext(datetime(2026, 11, 27, 5, tzinfo=timezone.utc))
@@ -345,6 +346,67 @@ def test_sgx_h2_vs_h1_skips_seasonal_halves_that_add_up_to_the_annual():
     assert sgx_periodic.find_half_year_ratio_outliers([(h1, h2)])
     assert not sgx_periodic.find_half_year_ratio_outliers([(h1, h2)], {("A.SI", "2026-12-31"): {"total_revenue": 400.0}})
     assert sgx_periodic.find_half_year_ratio_outliers([(h1, h2)], {("A.SI", "2026-12-31"): {"total_revenue": 900.0}})
+
+
+def half(period, end, revenue=100.0, net_income=10.0, symbol="A.SI"):
+    return {"symbol": symbol, "date": end, "period": period,
+            "income_statement": {"total_revenue": revenue, "net_income": net_income}}
+
+
+def test_sgx_h2_vs_h1_skips_an_h1_the_company_listed_during():
+    pair = (half("H1", "2025-09-30", 64.0), half("H2", "2026-03-31", 149.0))
+    assert not sgx_periodic.find_half_year_ratio_outliers([pair], listed={"A.SI": "2025-07-14"})
+    assert sgx_periodic.find_half_year_ratio_outliers([pair], listed={"A.SI": "2025-04-01"})
+    assert sgx_periodic.find_half_year_ratio_outliers([pair], listed={"A.SI": "2025-10-15"})
+
+
+def test_sgx_annual_mismatch_tolerance_owners_share_and_financial_services():
+    pair = (half("H1", "2026-06-30", 100.0, 50.0), half("H2", "2026-12-31", 100.0, 50.0))
+    annual = {("A.SI", "2026-12-31"): {"total_revenue": 185.0, "net_income_after_taxes": 130.0, "net_income": 101.0}}
+
+    def mismatches(field, skip=frozenset()):
+        return sgx_periodic.find_annual_mismatches([pair], annual, field, sgx_periodic.ANNUAL_FIELDS[field], skip)
+
+    assert not mismatches("total_revenue")
+    assert not mismatches("net_income")
+    annual[("A.SI", "2026-12-31")].update(total_revenue=150.0, net_income=None)
+    assert mismatches("total_revenue")
+    assert "annual table 130, 23% off" in mismatches("net_income")[0]["message"]
+    assert not mismatches("total_revenue", {"A.SI"})
+
+
+def test_sgx_half_not_stored_skips_halves_ending_before_listing():
+    rows = {"A.SI": [half("H2", "2025-12-31"), half("H2", "2026-12-31")]}
+    missing = [p["date"] for p in sgx_periodic.find_missing_halves(rows)]
+    assert missing == ["2025-06-30", "2026-06-30"]
+    assert [p["date"] for p in sgx_periodic.find_missing_halves(rows, {"A.SI": "2025-09-25"})] == ["2026-06-30"]
+    assert [p["date"] for p in sgx_periodic.find_missing_halves(rows, {"B.SI": "2025-09-25"})] == missing
+
+
+def test_sgx_periodic_annual_mismatch_alone_is_a_warning(monkeypatch):
+    rows = [{**half("H1", "2026-06-30"), "financial_year": 2026, "source_url": "u",
+             "balance_sheet": {"total_asset": 1.0, "total_equity": 1.0}, "cash_flow": {"net_cash_flow": 0.0}},
+            {**half("H2", "2026-12-31"), "financial_year": 2026, "source_url": "u",
+             "balance_sheet": {"total_asset": 1.0, "total_equity": 1.0}, "cash_flow": {"net_cash_flow": 0.0}}]
+    db = FakeDB(rows={"sgx_periodic_financial": rows, "sgx_company_report": [{"symbol": "A.SI"}],
+                      "sgx_companies": [{"symbol": "A.SI", "sector": "Industrials", "public_date": "2000-01-03"}],
+                      "sgx_financials_annual": [{"symbol": "A.SI", "date": "2026-12-31",
+                                                 "income_stmt_metrics": {"total_revenue": 300.0}}]})
+    monkeypatch.setattr(sgx_periodic, "get_supabase_client", lambda: db)
+    out = asyncio.run(sgx_periodic.SgxPeriodicGuardValidator().validate())
+    assert [(a["type"], a["severity"]) for a in out["anomalies"]] == [("annual_mismatch", "warning")]
+    assert out["status"] == "warning"
+    db.rows["sgx_company_report"].append({"symbol": "B.SI"})
+    out = asyncio.run(sgx_periodic.SgxPeriodicGuardValidator().validate())
+    assert out["status"] == "flagged"
+
+
+def test_sgx_official_missing_skips_inactive_symbols():
+    check = rule(sgx.DIVIDEND_RULES, "official_missing")
+    yahoo = {"symbol": "A.SI", "is_active": True,
+             "historical_dividends": {"2026": {"breakdown": [{"date": "2026-08-01", "total": 0.1}]}}}
+    assert found(check, {"yahoo": [yahoo], "dividends": []})
+    assert not found(check, {"yahoo": [{**yahoo, "is_active": False}], "dividends": []})
 
 
 def test_high_low_windows_ignore_no_trade_days():

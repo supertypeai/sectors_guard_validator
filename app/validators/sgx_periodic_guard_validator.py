@@ -1,7 +1,8 @@
 from calendar import monthrange
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from ..core.fetch import fetch_table
+from ..core.severity import FAIL, WARN, legacy_status, to_legacy
 from ..database.connection import get_supabase_client
 
 import json
@@ -12,6 +13,7 @@ GUARD_NAME = "sgx_periodic_guard"
 PERIODIC_TABLE = "sgx_periodic_financial"
 ANNUAL_TABLE = "sgx_financials_annual"
 COMPANY_TABLE = "sgx_company_report"
+LISTING_TABLE = "sgx_companies"
 
 PERIODIC_COLUMNS = (
     "symbol,date,period,financial_year,"
@@ -65,11 +67,19 @@ MAX_HALF_YEAR_RATIO = 1.8
 # year at the year-end rate and defines some lines its own way
 MAX_ANNUAL_GAP = 0.05
 
-# Its net_income is the owners' share, net_income_after_taxes the total
+# annual_mismatch only: year-end FX alone moves a year 5-10%
+MAX_ANNUAL_MISMATCH = 0.10
+
+# Its net_income is the owners' share, net_income_after_taxes the total, the
+# halves may print either
 ANNUAL_FIELDS = {
-    "total_revenue": "total_revenue",
-    "net_income": "net_income_after_taxes",
+    "total_revenue": ("total_revenue",),
+    "net_income": ("net_income_after_taxes", "net_income"),
 }
+
+# Gross vs net and insurance revenue: the annual table's revenue is not the
+# filing's for these
+ANNUAL_REVENUE_SKIP_SECTORS = {"Financial Services"}
 
 # A unit or currency slip moves a figure 1000x, a real business change rarely 20x
 MAX_PERIOD_JUMP = 20
@@ -114,6 +124,13 @@ def get_next_half_date(period_end: str) -> str:
         year += 1
 
     return date(year, month, monthrange(year, month)[1]).isoformat()
+
+
+def is_listing_stub(period_end: str, listed: str | None) -> bool:
+    # Listed inside the half: it covers only the months since the IPO
+    start = date.fromisoformat(get_first_half_date(period_end)) + timedelta(days=1)
+
+    return listed is not None and start.isoformat() < listed <= period_end
 
 
 def get_other_period(period: str) -> str:
@@ -458,10 +475,14 @@ def find_negative_revenue(rows: list[dict]) -> list[dict]:
 def find_half_year_ratio_outliers(
     pairs: list[tuple[dict, dict]],
     annual_by_key: dict[tuple[str, str], dict] | None = None,
+    listed: dict[str, str] | None = None,
 ) -> list[dict]:
     problems = []
 
     for first_half, second_half in pairs:
+        if is_listing_stub(first_half["date"], (listed or {}).get(first_half["symbol"])):
+            continue
+
         first_revenue = get_figure(first_half, "income_statement", "total_revenue")
         second_revenue = get_figure(second_half, "income_statement", "total_revenue")
 
@@ -470,7 +491,7 @@ def find_half_year_ratio_outliers(
 
         ratio = second_revenue / first_revenue
         annual = (annual_by_key or {}).get((second_half["symbol"], second_half["date"])) or {}
-        annual_revenue = annual.get(ANNUAL_FIELDS["total_revenue"])
+        annual_revenue = annual.get("total_revenue")
 
         # Seasonal or lumpy revenue is real when the halves add up to the annual figure
         if annual_revenue and get_gap(first_revenue + second_revenue, annual_revenue) <= MAX_ANNUAL_GAP:
@@ -493,27 +514,28 @@ def find_annual_mismatches(
     pairs: list[tuple[dict, dict]],
     annual_by_key: dict[tuple[str, str], dict],
     field_name: str,
-    annual_field_name: str,
+    annual_field_names: tuple[str, ...],
+    skip_symbols: set[str] = frozenset(),
 ) -> list[dict]:
     problems = []
 
     for first_half, second_half in pairs:
         annual = annual_by_key.get((second_half["symbol"], second_half["date"]))
 
-        if annual is None:
+        if annual is None or second_half["symbol"] in skip_symbols:
             continue
 
         first_value = get_figure(first_half, "income_statement", field_name)
         second_value = get_figure(second_half, "income_statement", field_name)
-        annual_value = annual.get(annual_field_name)
+        references = [v for name in annual_field_names if (v := annual.get(name)) is not None]
 
-        if None in (first_value, second_value, annual_value):
+        if None in (first_value, second_value) or not references:
             continue
 
         full_year = first_value + second_value
-        gap = get_gap(full_year, annual_value)
+        gap, annual_value = min((get_gap(full_year, v), v) for v in references)
 
-        if gap > MAX_ANNUAL_GAP:
+        if gap > MAX_ANNUAL_MISMATCH:
             problems.append(
                 build_row_problem(
                     second_half,
@@ -561,13 +583,16 @@ def get_months_between(start: str, end: str) -> int:
     return (end_date.year - start_date.year) * 12 + end_date.month - start_date.month
 
 
-def find_missing_halves(rows_by_symbol: dict[str, list[dict]]) -> list[dict]:
+def find_missing_halves(
+    rows_by_symbol: dict[str, list[dict]], listed: dict[str, str] | None = None
+) -> list[dict]:
     # Each problem is the half that is NOT in the table, its date and period.
     # Two cases:
     #   - the company's first stored half is an H2, so the H1 of that same year
     #     is missing
     #   - a half missing between two stored halves of the same company
-    # Older history before the first stored half was never loaded, not reported
+    # Older history before the first stored half was never loaded, and a half
+    # ending before the listing date was never filed, neither is reported
     problems = []
 
     for symbol, symbol_rows in rows_by_symbol.items():
@@ -607,7 +632,9 @@ def find_missing_halves(rows_by_symbol: dict[str, list[dict]]) -> list[dict]:
                 period_end = get_next_half_date(period_end)
                 period = get_other_period(period)
 
-    return problems
+    listed = listed or {}
+
+    return [p for p in problems if p["date"] >= listed.get(p["symbol"], "")]
 
 
 def find_missing_top_symbols(
@@ -656,7 +683,8 @@ class SgxPeriodicGuardValidator:
     checks over every row. Every problem is one anomaly, with the row's symbol and
     date, so the UI lists them one by one.
 
-    Every problem is flagged, and any problem marks the run flagged:
+    Every problem is flagged, except annual (a warning), and any flagged problem
+    marks the run flagged:
         keys     duplicate (symbol, date)
         labels   period not H1/H2, date not a month end, financial_year not matching
                  the date and period, or the row six months before an H2 not an H1
@@ -672,16 +700,20 @@ class SgxPeriodicGuardValidator:
                  negative revenue
         halves   h2_vs_h1_revenue: revenue only, H2 revenue below 0.56x or above
                  1.8x the H1 revenue of the same year (a wrong H1 holding one
-                 quarter, or a seasonal or acquisition year)
-        annual   H1 + H2 off sgx_financials_annual by over 5%, reference only as
-                 that table converts at the year-end rate
+                 quarter, or a seasonal or acquisition year), not for an H1
+                 the company listed during
+        annual   H1 + H2 off sgx_financials_annual by over 10%, reference only as
+                 that table converts at the year-end rate. Net income may match
+                 either the after-tax total or the owners' share, revenue is not
+                 compared for Financial Services
         jumps    revenue or total assets 20x or more off the previous half, a unit
                  or currency slip, else a reverse takeover
         coverage half_not_stored: an H1 or H2 that is not in the table, reported
                  with its own date and period. Either the H1 of a company whose
                  first stored half is an H2, or a half missing between two
-                 stored halves. Also a top 100 issuer by market cap with no
-                 row, or no half in the last 300 days
+                 stored halves, unless it ended before the listing date. Also a
+                 top 100 issuer by market cap with no row, or no half in the
+                 last 300 days
     """
 
     def __init__(self):
@@ -689,6 +721,7 @@ class SgxPeriodicGuardValidator:
         self.anomalies = []
         self.rows = None
         self.annual_by_key = None
+        self.companies = None
 
     def fetch_all(self, table: str, columns: str) -> list[dict]:
         return fetch_table(lambda: self.supabase.table(table).select(columns), table)
@@ -709,6 +742,15 @@ class SgxPeriodicGuardValidator:
 
         return self.annual_by_key
 
+    def get_companies(self) -> list[dict]:
+        if self.companies is None:
+            self.companies = self.fetch_all(LISTING_TABLE, "symbol,sector,public_date")
+
+        return self.companies
+
+    def get_listing_dates(self) -> dict[str, str]:
+        return {row["symbol"]: row["public_date"][:10] for row in self.get_companies() if row.get("public_date")}
+
     def get_top_symbols(self) -> list[str]:
         response = (
             self.supabase.table(COMPANY_TABLE)
@@ -721,13 +763,13 @@ class SgxPeriodicGuardValidator:
 
         return [row["symbol"] for row in response.data or []]
 
-    def report(self, check_type: str, problems: list[dict]) -> None:
+    def report(self, check_type: str, problems: list[dict], severity: str = FAIL) -> None:
         # check_type shows as the title, e.g. annual_mismatch as "Annual Mismatch"
         for problem in problems:
             self.anomalies.append(
                 {
                     "type": check_type,
-                    "severity": "flagged",
+                    "severity": to_legacy(severity),
                     **problem,
                 }
             )
@@ -786,19 +828,30 @@ class SgxPeriodicGuardValidator:
         rows_by_key = get_rows_by_key(labelled_rows)
         pairs = pair_halves(labelled_rows, rows_by_key)
 
-        self.report("h2_vs_h1_revenue", find_half_year_ratio_outliers(pairs, self.get_annual_by_key()))
+        self.report(
+            "h2_vs_h1_revenue",
+            find_half_year_ratio_outliers(pairs, self.get_annual_by_key(), self.get_listing_dates()),
+        )
 
     def check_annual(self) -> None:
         labelled_rows = get_labelled_rows(self.get_periodic_rows())
         pairs = pair_halves(labelled_rows, get_rows_by_key(labelled_rows))
         annual_by_key = self.get_annual_by_key()
+        skip_revenue = {
+            row["symbol"] for row in self.get_companies() if row.get("sector") in ANNUAL_REVENUE_SKIP_SECTORS
+        }
 
-        for field_name, annual_field_name in ANNUAL_FIELDS.items():
+        for field_name, annual_field_names in ANNUAL_FIELDS.items():
             self.report(
                 "annual_mismatch",
                 find_annual_mismatches(
-                    pairs, annual_by_key, field_name, annual_field_name
+                    pairs,
+                    annual_by_key,
+                    field_name,
+                    annual_field_names,
+                    skip_revenue if field_name == "total_revenue" else frozenset(),
                 ),
+                WARN,
             )
 
     def check_jumps(self) -> None:
@@ -816,7 +869,7 @@ class SgxPeriodicGuardValidator:
         rows_by_symbol = get_rows_by_symbol(labelled_rows)
         top_symbols = self.get_top_symbols()
 
-        self.report("half_not_stored", find_missing_halves(rows_by_symbol))
+        self.report("half_not_stored", find_missing_halves(rows_by_symbol, self.get_listing_dates()))
         self.report(
             "top_symbol_missing",
             find_missing_top_symbols(top_symbols, rows_by_symbol),
@@ -841,6 +894,7 @@ class SgxPeriodicGuardValidator:
         self.anomalies = []
         self.rows = None
         self.annual_by_key = None
+        self.companies = None
 
         for group in self.GROUPS:
             # One broken group is reported and the others still run
@@ -858,6 +912,7 @@ class SgxPeriodicGuardValidator:
                 )
 
         anomalies = self.anomalies
+        severities = [a["severity"] for a in anomalies]
 
         return {
             "table_name": GUARD_NAME,
@@ -865,6 +920,6 @@ class SgxPeriodicGuardValidator:
             "total_rows": len(self.rows or []),
             "anomalies_count": len(anomalies),
             "anomalies": anomalies,
-            "status": "flagged" if anomalies else "success",
+            "status": legacy_status(severities.count(to_legacy(FAIL)), severities.count(to_legacy(WARN))),
             "validations_performed": list(self.GROUPS),
         }
