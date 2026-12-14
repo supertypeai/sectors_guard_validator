@@ -37,6 +37,7 @@ VIEWED = Writer(BACKEND, runs_on=VIEW)
 SG_UPDATER, SGX_SCRAPER, YF = "sectors_sg_my_data_updater", "sgx_buyback_pipeline", "sectors_yf_data_updater"
 REITS = Writer("singapore_reits_pipeline", runs_on=ON_DEMAND)
 NEWS_API = Writer("sectors_news_endpoint", runs_on=API)
+US_PIPELINE = "sectors_us_pipeline"
 
 WRITERS: dict[str, tuple[Writer, ...]] = {
     "idx_daily_data": (Writer("sectors_idx_daily_data", ("daily_data_scraper.yml",), CRON_JOB),),
@@ -79,6 +80,15 @@ WRITERS: dict[str, tuple[Writer, ...]] = {
                               "idx_calc_metrics_quarterly", "idx_combine_financials_annual",
                               "idx_combine_financials_quarterly", "idx_active_company_profile", "idx_sector_reports",
                               "peers_data", "sgx_beta")},
+    "us_companies": (Writer(US_PIPELINE, ("companies", "filings"), DAGU),),
+    "us_daily_data": (Writer(US_PIPELINE, ("daily-prices",), DAGU),),
+    **{t: (Writer(US_PIPELINE, ("filings",), DAGU),) for t in (
+        "us_financials_annual", "us_financials_quarterly", "us_segments_annual", "us_segments_quarterly",
+        "us_debt_maturities_annual", "us_debt_maturities_quarterly", "us_buybacks_annual", "us_buybacks_quarterly")},
+    "us_institutional_holdings": (Writer(US_PIPELINE, ("holdings",), DAGU),),
+    "us_substantial_filings": (Writer(US_PIPELINE, ("ownership",), DAGU),),
+    "us_politician_trades": (Writer(US_PIPELINE, ("house-trades", "executive-trades"), DAGU),),
+    **{t: (Writer(US_PIPELINE, ("macro",), DAGU),) for t in ("us_macro_series_catalog", "us_macro_series")},
     "rpc_functions": (Writer(BACKEND, runs_on=FUNCTION),),
     **{t: (Writer("", runs_on=MANUAL),) for t in ("idx_manual_input", "sgx_manual_input")},
 }

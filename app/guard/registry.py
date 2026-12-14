@@ -4,7 +4,7 @@ from . import lineage
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .github_actions import GitHubActions
-from .rules import completeness, filings, financials, market, sgx, stock_page, text, text_quality
+from .rules import completeness, filings, financials, market, sgx, stock_page, text, text_quality, us
 from .yahoo_splits import MissingSplit
 
 OWNER = "data-pipeline"
@@ -51,6 +51,12 @@ TARGETS = {t.name: t for t in (
            "Each raw source is consistent and the sources agree", weekdays=(0,)),
     Target("website_financials", 3, OWNER, (6,), financials.WEBSITE_RULES,
            "The stock page's historical_financials obey the FCF identity"),
+    # US targets run on the WIB clock: the US trading day lands overnight, Tuesday to Saturday
+    Target("us_prices", 1, OWNER, (7,), us.PRICE_RULES,
+           "US prices land for every company each trading day, without gaps, jumps or share-count flips",
+           weekdays=(1, 2, 3, 4, 5)),
+    Target("us_companies", 2, OWNER, (8,), us.COMPANY_RULES,
+           "The US company list is complete and every company has financials", weekdays=(0,)),
 )}
 
 LEGACY_SETTINGS = {
