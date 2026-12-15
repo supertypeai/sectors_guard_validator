@@ -1,40 +1,15 @@
 from datetime import date, timedelta
 from statistics import median
 
-from ...core.calendar import TradingCalendar
-from ...core.severity import FAIL, WARN
-from ..core import Load, Rule, Setting
-from .common import day, group, hit, num
-
-MARKET = "US"
+from ....core.calendar import TradingCalendar
+from ....core.severity import FAIL, WARN
+from ...core import Load, Rule, Setting
+from ..common import day, group, hit, num
+from .shared import COMPANIES, MARKET, SPREAD, active_symbols, spread
 
 # The daily-prices run lands at 05:30 WIB, so before this hour the guard
 # still expects the trading day before
 PRICES_DUE_HOUR_WIB = 7
-
-# Dual share classes file under one SEC CIK
-SHARED_CIK_PAIRS = (
-    frozenset({"GOOG", "GOOGL"}),
-    frozenset({"FOX", "FOXA"}),
-    frozenset({"NWS", "NWSA"}),
-)
-
-REPORTING_CURRENCIES = ("USD", "EUR", "CNY")
-
-REQUIRED_COMPANY_FIELDS = (
-    "cik",
-    "name",
-    "reporting_currency",
-    "sector",
-    "fiscal_year_end",
-)
-
-COMPANIES = Load(
-    "us_companies",
-    "symbol,cik,name,reporting_currency,sector,fiscal_year_end,indices,is_active",
-)
-ANNUAL_SYMBOLS = Load("us_financials_annual", "symbol")
-QUARTERLY_SYMBOLS = Load("us_financials_quarterly", "symbol")
 
 RECENT_PRICES = Load(
     "us_daily_data",
@@ -59,14 +34,6 @@ NON_POSITIVE_CLOSES = Load(
 )
 
 
-def active_symbols(companies: list[dict]) -> set:
-    return {
-        company["symbol"]
-        for company in companies
-        if company.get("is_active")
-    }
-
-
 def expected_price_day(ctx) -> date:
     """
     The guard runs on WIB time, a day ahead of New York. The run that lands
@@ -80,109 +47,11 @@ def expected_price_day(ctx) -> date:
     return calendar.last_trading_day(ctx.today - timedelta(days=days_back))
 
 
-def spread(items: list[tuple], settings: dict, summary: str):
-    """
-    A run that stops halfway misses hundreds of companies at once, which reads
-    better as one finding than as hundreds
-    """
-    if len(items) > settings["max_symbols"]:
-        first_symbol, last_symbol = items[0][0], items[-1][0]
-
-        yield hit(
-            f"us_daily_data: {summary} for {len(items)} companies "
-            f"({first_symbol} to {last_symbol})",
-            field="us_daily_data",
-        )
-
-        return
-
-    for symbol, message in items:
-        yield hit(message, symbol=symbol)
-
-
-def active_count(data, ctx, settings):
-    count = len(active_symbols(data["companies"]))
-
-    if count < settings["min_active"]:
-        yield hit(
-            f"us_companies has {count} active companies, expected at least "
-            f"{settings['min_active']} (S&P 500 and Nasdaq-100)",
-            field="us_companies",
-        )
-
-
-def required_fields(data, ctx, settings):
-    for company in data["companies"]:
-        if not company.get("is_active"):
-            continue
-
-        missing = [
-            field
-            for field in REQUIRED_COMPANY_FIELDS
-            if not company.get(field)
-        ]
-
-        if not company.get("indices"):
-            missing.append("indices")
-
-        if missing:
-            yield hit(
-                f"{company['symbol']}: active with no {', '.join(missing)}",
-                symbol=company["symbol"],
-            )
-
-
-def reporting_currency(data, ctx, settings):
-    for company in data["companies"]:
-        currency = company.get("reporting_currency")
-
-        if currency and currency not in REPORTING_CURRENCIES:
-            yield hit(
-                f"{company['symbol']}: reporting_currency {currency}, "
-                f"expected one of {', '.join(REPORTING_CURRENCIES)}",
-                symbol=company["symbol"],
-            )
-
-
-def shared_cik(data, ctx, settings):
-    symbols_by_cik = group(
-        [
-            company
-            for company in data["companies"]
-            if company.get("is_active") and company.get("cik")
-        ],
-        key="cik",
-    )
-
-    for cik, companies in sorted(symbols_by_cik.items()):
-        symbols = frozenset(
-            company["symbol"]
-            for company in companies
-        )
-
-        if len(symbols) > 1 and symbols not in SHARED_CIK_PAIRS:
-            yield hit(
-                f"CIK {cik} is on {', '.join(sorted(symbols))}, "
-                f"which are not a known dual share class",
-                symbol=sorted(symbols)[0],
-            )
-
-
-def without_financials(data, ctx, settings):
-    reported = {
-        row["symbol"]
-        for key in ("annual", "quarterly")
-        for row in data[key]
-    }
-
-    for symbol in sorted(active_symbols(data["companies"]) - reported):
-        yield hit(
-            f"{symbol}: active with no row in us_financials_annual or us_financials_quarterly",
-            symbol=symbol,
-        )
-
-
 def freshness(data, ctx, settings):
+    """
+    The daily-prices run pushes the last trading day every weekday, so a
+    newest day before the expected one means the run did not push
+    """
     expected = expected_price_day(ctx)
     newest = max(
         (
@@ -202,6 +71,11 @@ def freshness(data, ctx, settings):
 
 
 def coverage_latest_day(data, ctx, settings):
+    """
+    Every active company has a close on a trading day, so one with no row on
+    the expected day was skipped by the run. Many at once collapse into one
+    finding
+    """
     expected = expected_price_day(ctx)
     priced = {
         row["symbol"]
@@ -218,10 +92,14 @@ def coverage_latest_day(data, ctx, settings):
         for symbol in sorted(active_symbols(data["companies"]) - priced)
     ]
 
-    yield from spread(missing, settings, f"no prices on {expected}")
+    yield from spread(missing, settings, "us_daily_data", f"no prices on {expected}")
 
 
 def close_positive(data, ctx, settings):
+    """
+    A stock never closes at or below zero, so such a close is a parse or unit
+    error
+    """
     for symbol, rows in group(data["prices"]).items():
         dates = sorted(
             str(row["date"])
@@ -235,6 +113,10 @@ def close_positive(data, ctx, settings):
 
 
 def ohlc_range(data, ctx, settings):
+    """
+    The open and the close sit between the day's low and high, with a small
+    tolerance for rounding
+    """
     tolerance = settings["tolerance"]
 
     for row in data["prices"]:
@@ -251,8 +133,9 @@ def ohlc_range(data, ctx, settings):
 
         if prices["low"] > body_low + tolerance or prices["high"] < body_high - tolerance:
             yield hit(
-                f"{row['symbol']}: {row['date']} open {prices['open']:g}, close {prices['close']:g} "
-                f"outside low {prices['low']:g} to high {prices['high']:g}",
+                f"{row['symbol']}: {row['date']} open {prices['open']:g}, "
+                f"close {prices['close']:g} outside low {prices['low']:g} "
+                f"to high {prices['high']:g}",
                 symbol=row["symbol"],
                 date=str(row["date"]),
             )
@@ -289,6 +172,10 @@ def price_gap(data, ctx, settings):
 
 
 def extreme_move(data, ctx, settings):
+    """
+    Big one-day moves happen, but most this size are a split or spinoff the
+    closes were not adjusted for
+    """
     for symbol, rows in sorted(group(data["prices"]).items()):
         ordered = sorted(
             (
@@ -315,6 +202,10 @@ def extreme_move(data, ctx, settings):
 
 
 def market_cap_missing(data, ctx, settings):
+    """
+    Market cap is the close times the stored share count, so it goes empty
+    when the share count went missing
+    """
     for symbol, rows in sorted(group(data["prices"]).items()):
         ordered = sorted(rows, key=lambda row: str(row["date"]))
 
@@ -386,39 +277,6 @@ def implied_shares_flip(data, ctx, settings):
 
             break
 
-
-SPREAD = {
-    "max_symbols": Setting(
-        20,
-        1,
-        600,
-        help="More companies than this become one finding",
-    ),
-}
-
-COMPANY_RULES = (
-    Rule(
-        "active_count",
-        {"companies": COMPANIES},
-        active_count,
-        FAIL,
-        {"min_active": Setting(480, 1, 600)},
-    ),
-    Rule("required_fields", {"companies": COMPANIES}, required_fields, FAIL),
-    Rule("reporting_currency", {"companies": COMPANIES}, reporting_currency, WARN),
-    Rule("shared_cik", {"companies": COMPANIES}, shared_cik, WARN),
-    Rule(
-        "without_financials",
-        {
-            "companies": COMPANIES,
-            "annual": ANNUAL_SYMBOLS,
-            "quarterly": QUARTERLY_SYMBOLS,
-        },
-        without_financials,
-        WARN,
-        tables=("us_companies", "us_financials_annual", "us_financials_quarterly"),
-    ),
-)
 
 PRICE_RULES = (
     Rule("freshness", {"prices": RECENT_PRICES}, freshness, FAIL),
