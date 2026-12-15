@@ -10,7 +10,7 @@ from postgrest.types import ReturnMethod
 
 from ..core.fetch import or_filter
 from ..core.severity import FAIL, WARN
-from . import delivery, events, messages
+from . import delivery, events, layer2_us, messages
 from .actions import _chunks
 from .core import ERROR, PASS, iso_z
 from .registry import TARGETS
@@ -50,6 +50,8 @@ def _symbol(f: dict):
 
 
 def _evidence(db, f: dict) -> list:
+    if layer2_us.applies(f):
+        return layer2_us.evidence(db, f)
     try:
         rule, sym = _rule(f["target"], f["check_name"]), _symbol(f)
         if not _eligible(f):
@@ -64,6 +66,10 @@ def _evidence(db, f: dict) -> list:
     except Exception:
         logger.warning("evidence for %s unavailable", f.get("fingerprint"), exc_info=True)
         return []
+
+
+def _can_look(f: dict) -> bool:
+    return bool(layer2_us.lookups(f)) if layer2_us.applies(f) else _eligible(f)
 
 
 def _eligible(f: dict) -> bool:
@@ -84,12 +90,14 @@ def _entries(db, rows: list) -> list:
     groups: dict = {}
     for f in rows:
         groups.setdefault(_group(f), []).append(f)
-    with_evidence, rest, tries = [], [], 0
+    with_evidence, rest, tries, notes = [], [], 0, layer2_us.RuleNotes(db)
     for members in groups.values():
-        look = len(with_evidence) < CAP and tries < EVIDENCE_TRIES and _eligible(members[0])
+        look = len(with_evidence) < CAP and tries < EVIDENCE_TRIES and _can_look(members[0])
         tries += look
         evidence = _evidence(db, members[0]) if look else []
         entry = {**members[0], "evidence": evidence, "fingerprints": [m["fingerprint"] for m in members]}
+        if about := notes.about(members[0]):
+            entry["rule"] = about
         if len(members) > 1:
             entry |= {"count": len(members), "examples": [m.get("key") for m in members[:EXAMPLES]]}
         (with_evidence if evidence else rest).append(entry)

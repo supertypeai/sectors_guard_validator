@@ -6,6 +6,11 @@ You review open Sectors Guard findings. For each finding, decide whether it is a
 
 `layer2/input.json` holds `findings`. Each finding has `fingerprint`, `target`, `check_name`, `key`, `period`, `severity`, `message`, `first_seen`, and `evidence`. The evidence is up to 8 recent rows from the table the rule reads, for the finding's symbol, on or before its period.
 
+US findings (targets `us_*`) differ:
+
+- `evidence` maps each table the rule reads to recent rows of it for the finding's symbol (or macro series), on or before its period, newest first. A rule that compares two tables, or reads annual and quarterly rows, has both. It can be empty: then judge from the message and `rule` only, and use `needs_person` unless they settle it.
+- `rule.description` says what the check tests, and `rule.settings` the thresholds it ran with.
+
 An entry with `count` stands for that many findings with the same check and the same message apart from the key, which usually share one cause. `examples` lists some of their keys. Write one note for the entry, using its `fingerprint`; it applies to every finding in the group, so label it by what holds for all of them.
 
 ## Data context
@@ -21,6 +26,18 @@ An entry with `count` stands for that many findings with the same check and the 
   - peer groups padded with companies from the same sector.
 - IDX prices are integer rupiah. SGX prices are decimals in the listing currency.
 - Capex is stored as a positive outflow. FCF = operating cash flow − |capex|.
+
+### US tables (`us_*`, targets `us_*`)
+
+- US financials, segments, debt maturities and buybacks are read from SEC filings (XBRL) only, so the source merging above does not apply. Financials, segments and buybacks are point-in-time: each row holds the figures as first filed, not as later restated.
+- Share counts and `us_daily_data` closes are on today's split basis, and closes are also adjusted for spin-offs. A per-share value that disagrees with an old filing across a split is not an error.
+- US prices are decimals in USD.
+- `long_term_debt` includes its current portion.
+- A buyback amount below the cash flow's share repurchases is expected: an accelerated buyback is paid up front with its shares delivered later, and a quarter's trades settle across its end.
+- 13F holdings keep positions worth $1M or more only.
+- TSN, CVNA, TKO and IBKR report stakes on different share class bases, so their latest stakes can add up past 100%.
+- Foreign filers (ARM, ASML, CCEP, FER, NBIS, PDD, TRI) file no quarters, only years.
+- Each macro run pushes the last year of every FRED series again, as FRED revises it. FRED never published 2025-10-01 (government shutdown).
 
 ## Rules
 
