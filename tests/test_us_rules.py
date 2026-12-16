@@ -255,6 +255,18 @@ def observation(series_id: str, day: str, value: float = 1.0, **fields) -> dict:
     }
 
 
+def test_series_landed_finds_a_series_the_run_left_out():
+    observations = [
+        observation("DGS10", "2026-12-14", updated_at="2026-12-15T23:07:00+00:00"),
+        observation("DGS30", "2026-12-14", updated_at="2026-12-15T23:06:00+00:00"),
+        observation("DFF", "2026-12-10", updated_at="2026-12-11T23:01:00+00:00"),
+        observation("DFF", "2026-12-09", updated_at="2026-12-11T23:01:00+00:00"),
+    ]
+    found = run_macro("series_landed", {"observations": observations})
+
+    assert [finding["field"] for finding in found] == ["DFF"]
+
+
 def test_catalog_complete_wants_every_series_observed():
     catalog = [
         series("UNRATE", "monthly"),
@@ -420,8 +432,11 @@ class FakeQuery:
 class FakeDatabase:
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
+        self.names = []
 
     def table(self, name: str) -> FakeQuery:
+        self.names.append(name)
+
         return FakeQuery(self.rows)
 
 
@@ -443,6 +458,31 @@ def test_run_landed_reads_the_newest_write(updated_at, flagged):
     assert rows_read == 1
     assert bool(found) is flagged
 
+
+
+# Wednesday 2026-12-16 07:00 WIB, the us_financials target's hour
+WEDNESDAY_MORNING = RunContext(datetime(2026, 12, 16, 0, tzinfo=timezone.utc))
+
+
+@pytest.mark.parametrize("updated_at,flagged", [
+    # Tuesday's 02:00 UTC filings run pushed us_companies an hour later
+    ("2026-12-15T03:10:00+00:00", False),
+    # Last written Friday: Tuesday's run did not land
+    ("2026-12-11T06:08:16+00:00", True),
+])
+def test_filings_run_shows_in_us_companies(updated_at, flagged):
+    check = next(
+        rule
+        for rule in us.FINANCIAL_RULES
+        if rule.name == "run_landed"
+    )
+    database = FakeDatabase([{"updated_at": updated_at}])
+    rows_read, found = check.run(WEDNESDAY_MORNING, database, defaults(check))
+
+    assert rows_read == 1
+    assert database.names == ["us_companies"]
+    assert bool(found) is flagged
+    assert "us_buybacks_quarterly" in check.tables
 
 def run_financials(name: str, data: dict, ctx: RunContext = TUESDAY_MORNING) -> list[dict]:
     return run(name, data, ctx, rules=us.FINANCIAL_RULES)
@@ -1117,6 +1157,38 @@ def test_approvals_never_age_and_money_left_needs_one_to_rise():
 
     assert flagged(run_buybacks("approval_age", data)) == ["AAA"]
     assert flagged(run_buybacks("remaining_rises", data)) == ["BBB"]
+
+
+def test_an_older_rise_in_money_left_is_history():
+    rows = [
+        buyback(
+            "OLD",
+            start,
+            end,
+            quarter,
+            latest_authorized_year=2023,
+            remaining_amount=remaining,
+        )
+        for start, end, quarter, remaining in (
+            ("2024-01-01", "2024-03-31", "Q1", 100),
+            ("2024-04-01", "2024-06-30", "Q2", 300),
+            ("2024-07-01", "2024-09-30", "Q3", 250),
+        )
+    ]
+    data = {"annual": [], "quarterly": rows}
+
+    assert run_buybacks("remaining_rises", data) == []
+
+
+def test_buyback_quarters_a_few_percent_off_their_year_pass():
+    calendar_ends = ("2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31")
+    annual = [
+        buyback("CLOSE", "2025-01-01", "2025-12-31", amount_purchased=400),
+    ]
+    quarterly = buyback_quarters("CLOSE", calendar_ends, (100, 100, 100, 116))
+    found = run_buybacks("quarters_vs_year", {"annual": annual, "quarterly": quarterly})
+
+    assert found == []
 
 
 def run_ownership(name: str, data: dict) -> list[dict]:

@@ -506,27 +506,29 @@ def approval_age(data, ctx, settings):
 def remaining_rises(data, ctx, settings):
     """
     The amount left goes down as shares are bought unless a new approval adds
-    to it, so a rise with no new approval read is worth a look
+    to it, so a rise with no new approval read is worth a look. Only each
+    company's newest period is compared, the money left the dashboard shows
     """
     for kind in ("annual", "quarterly"):
         for symbol, rows in sorted(group(data[kind]).items()):
-            ordered = sorted(rows, key=itemgetter("period_end"))
+            if len(rows) < 2:
+                continue
 
-            for previous, current in zip(ordered, ordered[1:]):
-                before = num(previous.get("remaining_amount"))
-                after = num(current.get("remaining_amount"))
-                same_approval = all(
-                    previous.get(column) == current.get(column)
-                    for column in ("latest_authorized_year", "latest_authorized_amount")
+            previous, current = sorted(rows, key=itemgetter("period_end"))[-2:]
+            before = num(previous.get("remaining_amount"))
+            after = num(current.get("remaining_amount"))
+            same_approval = all(
+                previous.get(column) == current.get(column)
+                for column in ("latest_authorized_year", "latest_authorized_amount")
+            )
+
+            if before and after and same_approval and after > before * 1.01:
+                yield hit(
+                    f"{period_label(current)}: {after:,.0f} left, up from {before:,.0f} "
+                    f"with no new approval read",
+                    symbol=symbol,
+                    date=str(current["period_end"]),
                 )
-
-                if before and after and same_approval and after > before * 1.01:
-                    yield hit(
-                        f"{period_label(current)}: {after:,.0f} left, up from {before:,.0f} "
-                        f"with no new approval read",
-                        symbol=symbol,
-                        date=str(current["period_end"]),
-                    )
 
 
 BUYBACK_RULES = (
@@ -536,7 +538,9 @@ BUYBACK_RULES = (
         BUYBACKS,
         quarters_vs_year,
         WARN,
-        {"tolerance": Setting(0.03, 0.0, 1.0)},
+        # A few percent off is more often a quarter restated in a later
+        # filing than a misread
+        {"tolerance": Setting(0.05, 0.0, 1.0)},
         tables=TABLES,
     ),
     Rule(

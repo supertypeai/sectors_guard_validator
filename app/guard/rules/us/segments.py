@@ -321,7 +321,9 @@ SEGMENT_RULES = (
         {
             "tolerance": Setting(0.02, 0.0, 1.0),
             "skip_symbols": skip_setting(
-                ("RJF", "FITB", "HBAN", "MTB", "NTRS", "AMP", "PM"),
+                # Banks report segment revenue net of interest expense, and
+                # APO's segment figures are its own earnings measures
+                ("RJF", "FITB", "HBAN", "MTB", "NTRS", "STT", "C", "AMP", "APO", "PM"),
                 "Companies whose segment revenue is defined apart from total revenue",
             ),
         },

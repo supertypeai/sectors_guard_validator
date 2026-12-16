@@ -1,17 +1,19 @@
+from datetime import timedelta
 from operator import itemgetter
 
 from ....core.calendar import TradingCalendar
 from ....core.severity import FAIL, WARN
-from ...core import Check, Load, Rule, Setting, parse_ts
+from ...core import Load, Rule, Setting, parse_ts
 from ..common import day, group, hit, num
-from .shared import MARKET, spread
+from .shared import MARKET, RunLanded, spread
 
 SERIES = "us_macro_series"
 
 CATALOG = Load("us_macro_series_catalog", "series_id,name,category,frequency")
 OBSERVATIONS = Load(
     SERIES,
-    "series_id,date,value,prior_date,prior_value,change,yoy_date,yoy_value,yoy_change",
+    "series_id,date,value,prior_date,prior_value,change,yoy_date,yoy_value,yoy_change,"
+    "updated_at",
     "date",
     days=400,
     sweep_days=7000,
@@ -235,53 +237,50 @@ def curve_complete(data, ctx, settings):
     )
 
 
-class RunLanded(Check):
+def series_landed(data, ctx, settings):
     """
-    Each macro run pushes the last year again, as FRED revises it, so the
-    newest updated_at is the last run that landed. Dagu's runs are out of
-    the guard's sight, and this is how a stopped run shows
+    Each run pushes the last year of every series within minutes, so a
+    series last written well before the newest write was left out of the
+    run that landed. run_landed reads the newest write only, and misses it
     """
+    written = {}
 
-    name = "run_landed"
-    SEVERITY = FAIL
-    SETTINGS = {
-        # Runs Monday to Friday at 23:00 UTC, an hour before this target.
-        # Half a day allows for a queue behind the daily prices run
-        "max_age_hours": Setting(12, 1, 240),
-    }
-    table = SERIES
-    tables = (SERIES,)
+    for row in data["observations"]:
+        stamp = parse_ts(row.get("updated_at"))
+        series_id = row["series_id"]
 
-    def run(self, ctx, db, settings):
-        rows = (
-            db.table(SERIES)
-            .select("updated_at")
-            .order("updated_at", desc=True)
-            .limit(1)
-            .execute()
-            .data
-        )
-        landed = parse_ts(rows[0]["updated_at"]) if rows else None
+        if stamp and (series_id not in written or stamp > written[series_id]):
+            written[series_id] = stamp
 
-        if landed is None:
-            return 0, [hit(f"{SERIES} has no rows", field=SERIES)]
+    if not written:
+        return
 
-        age_hours = (ctx.now - landed).total_seconds() / 3600
+    newest = max(written.values())
+    allowed = timedelta(hours=settings["max_behind_hours"])
 
-        if age_hours <= settings["max_age_hours"]:
-            return 1, []
-
-        return 1, [
-            hit(
-                f"{SERIES}: last written {landed:%Y-%m-%d %H:%M} UTC, {age_hours:.0f} hours ago "
-                f"(allowed {settings['max_age_hours']}): did sectors_us_pipeline macro run?",
-                field="updated_at",
+    for series_id, stamp in sorted(written.items()):
+        if newest - stamp > allowed:
+            yield hit(
+                f"{series_id}: last written {stamp:%Y-%m-%d %H:%M} UTC, the run of "
+                f"{newest:%Y-%m-%d %H:%M} UTC left it out",
+                field=series_id,
             )
-        ]
 
 
 MACRO_RULES = (
-    RunLanded(),
+    # Each run pushes the last year again, as FRED revises it. Runs Monday
+    # to Friday at 23:00 UTC, an hour before this target. Half a day
+    # allows for a queue behind the daily prices run
+    RunLanded(SERIES, "macro", max_age_hours=12),
+    Rule(
+        "series_landed",
+        {"observations": OBSERVATIONS},
+        series_landed,
+        FAIL,
+        # A run writes every series within minutes of each other
+        {"max_behind_hours": Setting(6, 1, 240)},
+        tables=(SERIES,),
+    ),
     Rule(
         "catalog_complete",
         {

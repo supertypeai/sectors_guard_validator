@@ -1,4 +1,5 @@
-from ...core import Load, Setting
+from ....core.severity import FAIL
+from ...core import Check, Load, Setting, parse_ts
 from ..common import hit
 
 MARKET = "US"
@@ -83,3 +84,49 @@ def spread(
 
     for key_value, message in items:
         yield hit(message, **{key: key_value})
+
+
+class RunLanded(Check):
+    """
+    A run that rewrites rows of a table stamps their updated_at, so its
+    newest value is the last run that landed. Dagu's runs are out of the
+    guard's sight, and this is how a stopped run shows
+    """
+
+    name = "run_landed"
+    SEVERITY = FAIL
+
+    def __init__(self, table: str, job: str, max_age_hours: int, tables: tuple = ()):
+        self.table, self.job = table, job
+        self.tables = tables or (table,)
+        self.SETTINGS = {
+            "max_age_hours": Setting(max_age_hours, 1, 240),
+        }
+
+    def run(self, ctx, db, settings):
+        rows = (
+            db.table(self.table)
+            .select("updated_at")
+            .order("updated_at", desc=True)
+            .limit(1)
+            .execute()
+            .data
+        )
+        landed = parse_ts(rows[0]["updated_at"]) if rows else None
+
+        if landed is None:
+            return 0, [hit(f"{self.table} has no rows", field=self.table)]
+
+        age_hours = (ctx.now - landed).total_seconds() / 3600
+
+        if age_hours <= settings["max_age_hours"]:
+            return 1, []
+
+        return 1, [
+            hit(
+                f"{self.table}: last written {landed:%Y-%m-%d %H:%M} UTC, "
+                f"{age_hours:.0f} hours ago (allowed {settings['max_age_hours']}): "
+                f"did sectors_us_pipeline {self.job} run?",
+                field="updated_at",
+            )
+        ]

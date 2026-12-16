@@ -7,6 +7,7 @@ from ..common import day, group, hit, num
 from .shared import (
     COMPANIES,
     PERIOD_END_DAYS,
+    RunLanded,
     active_symbols,
     period_label,
     skip_setting,
@@ -561,7 +562,28 @@ def revenue_jump(data, ctx, settings):
 
 TABLES = ("us_financials_annual", "us_financials_quarterly")
 
+# Every table the filings run writes
+FILINGS_TABLES = (
+    *TABLES,
+    "us_segments_annual",
+    "us_segments_quarterly",
+    "us_debt_maturities_annual",
+    "us_debt_maturities_quarterly",
+    "us_buybacks_annual",
+    "us_buybacks_quarterly",
+)
+
 FINANCIAL_RULES = (
+    # The filings run pushes every us_companies row (each company's
+    # reporting currency) before its period tables, which take new periods
+    # only, so us_companies shows the run even in a week with no new
+    # filing. Runs Tuesday and Friday at 02:00 UTC, a day before this target
+    RunLanded(
+        "us_companies",
+        "filings",
+        max_age_hours=48,
+        tables=FILINGS_TABLES,
+    ),
     Rule(
         "stale_reports",
         {
