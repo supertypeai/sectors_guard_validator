@@ -80,11 +80,9 @@ def publish(db, gh, now: datetime, dry_run: bool = False) -> str:
     head, text = title(now.astimezone(WIB).date()), body(fresh, missing)
     if dry_run:
         return f"{head}\n{len(fresh)} new rows in {sorted(changes)}; open PR: {pr and pr['html_url']}\n\n{text}"
-    unlink = {"exported_at": None, "exported_ref": None}
     if not changes:
         if pr:
             gh.send("PATCH", f"/repos/{REPO}/pulls/{pr['number']}", {"state": "closed"})
-            db.table("guard_correction").update(unlink).eq("exported_ref", pr["html_url"]).execute()
         return "nothing new" + (f"; closed {pr['html_url']}" if pr else "")
     sha = _commit(gh, base_sha, changes, f"{head} ({len(fresh)} rows)")
     if gh.get(f"/repos/{REPO}/git/ref/heads/{BRANCH}"):
@@ -96,7 +94,4 @@ def publish(db, gh, now: datetime, dry_run: bool = False) -> str:
     else:
         url = gh.send("POST", f"/repos/{REPO}/pulls", {"title": head, "head": BRANCH, "base": BASE, "body": text})[
             "html_url"]
-    ids = [int(r["Ref"].split(":")[1]) for r in fresh]
-    db.table("guard_correction").update({"exported_at": now.isoformat(), "exported_ref": url}).in_("id", ids).execute()
-    db.table("guard_correction").update(unlink).eq("exported_ref", url).not_.in_("id", ids).execute()
     return f"{len(fresh)} new rows in {url}"

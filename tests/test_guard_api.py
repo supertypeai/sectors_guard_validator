@@ -44,9 +44,9 @@ def test_resolve_with_correction_validates_first_then_records_it(client, auth_he
 
 def test_withdraw_skips_partly_undone_corrections():
     db = FakeDB(rows={"guard_correction": [{"id": 1, "fingerprints": ["a"]}, {"id": 2, "fingerprints": ["a", "b"]}]})
-    corrections.withdraw(db, 5, {"a"}, datetime(2026, 12, 16, tzinfo=timezone.utc))
-    [update] = [ops for t, ops in db.calls if t == "guard_correction" and ops[0][0] == "update"]
-    assert ("eq", ("id", 1), {}) in update
+    corrections.withdraw(db, 5, {"a"})
+    [delete] = [ops for t, ops in db.calls if t == "guard_correction" and ops[0][0] == "delete"]
+    assert ("eq", ("id", 1), {}) in delete
 
 
 def test_inbox_threads_reports_into_boxes(client, auth_header, monkeypatch):

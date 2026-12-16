@@ -179,15 +179,9 @@ def bulk(body: Bulk):
     return {k: out[k] for k in ("updated", "skipped", "event_id", "correction_id") if k in out}
 
 
-class CorrectionEdit(BaseModel):
-    actor: str
-    fields: dict
-
-
 @guard_router.post("/corrections/{cid}")
-def edit_correction(cid: int, body: CorrectionEdit):
-    return _guarded(corrections.update, get_supabase_client(), _need(body.actor, "actor"), cid, body.fields,
-                    _now().astimezone(WIB).date())
+def edit_correction(cid: int, fields: dict):
+    return _guarded(corrections.update, get_supabase_client(), cid, fields, _now().astimezone(WIB).date())
 
 
 class Actor(BaseModel):

@@ -100,7 +100,7 @@ def act(db, actor: str, action: str, fingerprints: list[str], note: str, days: i
                                      **({"correction": True} if correction else {})})
     out = {"updated": len(updated), "skipped": skipped, "event_id": event_id, "rows": updated}
     if correction:
-        out["correction_id"] = corrections.record(db, actor, event_id, target, check, list(changes), correction)["id"]
+        out["correction_id"] = corrections.record(db, actor, event_id, target, list(changes), correction)["id"]
     return out
 
 
@@ -127,8 +127,7 @@ def undo(db, actor: str, event_id: int, now: datetime) -> dict:
         raise ValueError("already undone")
     fps = list(prior)
     touched = {fp for chunk in _chunks(fps)
-               for e in db.table("guard_event").select("fingerprints").gt("id", event_id)
-               .not_.in_("action", ["comment", "correction"])
+               for e in db.table("guard_event").select("fingerprints").gt("id", event_id).neq("action", "comment")
                .ov("fingerprints", chunk).execute().data or [] for fp in e["fingerprints"]}
     rows = [r for r in _rows(db, fps) if r["fingerprint"] not in touched and _still(ev["action"], r, now)]
     restore = {r["fingerprint"]: prior[r["fingerprint"]] for r in rows}
@@ -137,7 +136,7 @@ def undo(db, actor: str, event_id: int, now: datetime) -> dict:
         return {"restored": 0, "skipped": skipped, "event_id": None}
     _apply(db, restore)
     if ev["action"] == "resolve":
-        corrections.withdraw(db, event_id, set(restore), now)
+        corrections.withdraw(db, event_id, set(restore))
     new_id = events.record(db, actor, "undo", target=ev.get("target"), check=ev.get("check_name"),
                            fingerprints=list(restore), summary=f"Undid {ev['action']} of {len(restore)} findings",
                            detail={"undoes": event_id, "action": ev["action"]})

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import date, datetime
-
-from . import events
+from datetime import date
 
 logger = logging.getLogger(__name__)
 ITEMS = ("Insider trading", "Financial statement", "Dividend", "Stock price", "Company profile", "Ownership", "Other")
@@ -22,8 +20,7 @@ DEFAULT_ITEM = {
 TEXT = ("item", "particulars", "pre_value", "post_value")
 EDITABLE = (*TEXT, "source", "treatment_date", "public")
 MAX = 300
-COLS = "id,created_at,created_by,fingerprints,target,market,item,particulars,pre_value,post_value,source," \
-       "treatment_date,public,withdrawn_at,exported_at,exported_ref"
+COLS = "id,created_at,created_by,fingerprints,market,item,particulars,pre_value,post_value,source,treatment_date,public"
 NUMBER = re.compile(r"^-?\d+(\.\d+)?$")
 
 
@@ -56,17 +53,15 @@ def clean(c: dict, today: date) -> dict:
             **({"market": c["market"]} if c.get("market") else {})}
 
 
-def record(db, actor: str, event_id: int | None, target: str, check: str, fingerprints: list[str], c: dict) -> dict:
-    row = {"market": market(target), **c, "created_by": actor, "event_id": event_id, "target": target,
-           "check_name": check, "fingerprints": fingerprints}
+def record(db, actor: str, event_id: int | None, target: str, fingerprints: list[str], c: dict) -> dict:
+    row = {"market": market(target), **c, "created_by": actor, "event_id": event_id, "fingerprints": fingerprints}
     return db.table("guard_correction").insert(row).execute().data[0]
 
 
-def withdraw(db, event_id: int, restored: set, now: datetime) -> None:
-    for r in db.table("guard_correction").select("id,fingerprints").eq("event_id", event_id) \
-            .is_("withdrawn_at", "null").execute().data or []:
+def withdraw(db, event_id: int, restored: set) -> None:
+    for r in db.table("guard_correction").select("id,fingerprints").eq("event_id", event_id).execute().data or []:
         if set(r["fingerprints"]) <= restored:
-            db.table("guard_correction").update({"withdrawn_at": now.isoformat()}).eq("id", r["id"]).execute()
+            db.table("guard_correction").delete().eq("id", r["id"]).execute()
 
 
 def for_finding(db, fp: str) -> list[dict]:
@@ -78,7 +73,7 @@ def for_finding(db, fp: str) -> list[dict]:
         return []
 
 
-def update(db, actor: str, cid: int, fields: dict, today: date) -> dict:
+def update(db, cid: int, fields: dict, today: date) -> dict:
     found = db.table("guard_correction").select(COLS).eq("id", cid).limit(1).execute().data
     if not found:
         raise LookupError("correction not found")
@@ -88,15 +83,12 @@ def update(db, actor: str, cid: int, fields: dict, today: date) -> dict:
     if not changed:
         return old
     saved = db.table("guard_correction").update(changed).eq("id", cid).execute().data
-    events.record(db, actor, "correction", target=old["target"], check=old.get("check_name"),
-                  fingerprints=old["fingerprints"], summary=f"Edited correction · {new['particulars']}",
-                  detail={"correction_id": cid, "changed": changed})
     return (saved or [{**old, **changed}])[0]
 
 
 def pending(db, mkt: str = "IDX") -> list[dict]:
     return db.table("guard_correction").select(COLS).eq("market", mkt).eq("public", True) \
-        .is_("withdrawn_at", "null").order("treatment_date").order("id").execute().data or []
+        .order("treatment_date").order("id").execute().data or []
 
 
 def _num(v: str):
