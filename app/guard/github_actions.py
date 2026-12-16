@@ -72,6 +72,12 @@ class GitHub:
                 r.raise_for_status()
                 return r.json()
 
+    def send(self, method: str, path: str, body: dict):
+        self.calls += 1
+        r = self.client.request(method, path, json=body)
+        r.raise_for_status()
+        return r.json() if r.content else None
+
     def discover(self, owner: str) -> list[dict]:
         repos, page = [], 1
         while True:

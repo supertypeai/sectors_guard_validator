@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..database.connection import get_supabase_client
-from . import layer2
+from . import layer2, treatment_pr
+from .github_actions import GitHub
 from .registry import TARGETS
 from .runner import run_due, run_target
 
@@ -48,6 +49,15 @@ def layer2_fail(db, args) -> int:
     return 0
 
 
+def treatment(db, args) -> int:
+    if not treatment_pr.token():
+        print("TREATMENT_GITHUB_TOKEN is not set")
+        return 1
+    with GitHub(treatment_pr.token()) as gh:
+        print(treatment_pr.publish(db, gh, datetime.now(timezone.utc), args.dry_run))
+    return 0
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(prog="python -m app.guard")
     sub = p.add_subparsers(dest="command", required=True)
@@ -66,6 +76,8 @@ if __name__ == "__main__":
     i.add_argument("--model", required=True)
     f = sub.add_parser("layer2-fail")
     f.add_argument("--reason", required=True)
+    t = sub.add_parser("treatment-pr")
+    t.add_argument("--dry-run", action="store_true", help="print the PR without writing to GitHub or the database")
     args = p.parse_args()
     db = get_supabase_client()
     if args.command == "run":
@@ -74,4 +86,4 @@ if __name__ == "__main__":
             p.error(f"give --due or targets from {list(TARGETS)}; unknown: {unknown}")
         raise SystemExit(asyncio.run(run(db, args)))
     raise SystemExit({"layer2-export": layer2_export, "layer2-ingest": layer2_ingest,
-                      "layer2-fail": layer2_fail}[args.command](db, args))
+                      "layer2-fail": layer2_fail, "treatment-pr": treatment}[args.command](db, args))
