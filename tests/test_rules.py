@@ -237,6 +237,18 @@ def test_filing_price_checks_each_trade_on_its_own_day_unless_both_sides_filed_i
     assert not found(check, {"filings": [filing(1, 400), filing(2, 400)], "prices": px})
 
 
+def test_filing_price_adjusts_trades_before_an_applied_split():
+    check = filings.RULES[0]
+    px = [{"symbol": "A.JK", "date": "2026-11-18", "low": 48, "high": 52, "close": 50}]
+    data = lambda applied: {"prices": px, "filings": [{"id": 1, "symbol": "A.JK", "timestamp": "2026-11-18T03:00:00",
+                                                       "price": 200}],
+                            "splits": [{"symbol": "A.JK", "date": "2026-11-19", "split_ratio": 4, "applied_on": applied},
+                                       {"symbol": "A.JK", "date": "2026-11-18", "split_ratio": 2, "applied_on": applied}]}
+    assert found(check, data(None))
+    assert found(check, {**data("2026-11-19"), "splits": data("2026-11-19")["splits"][1:]})
+    assert not found(check, data("2026-11-19"))
+
+
 @pytest.mark.parametrize("latest,missing", [("2026-11-27", False), ("2026-11-26", True)])
 def test_sector_reports_on_monday_look_for_friday(monkeypatch, latest, missing):
     import app.validators.idx_financial_validator as mod
