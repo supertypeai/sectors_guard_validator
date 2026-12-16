@@ -120,7 +120,7 @@ class Preview(BaseModel):
 class ActivityQuery(BaseModel):
     actor: list[str] = []
     action: list[str] = Field([], description="ack, snooze, resolve, reopen, undo, label, setting, run, comment, "
-                                              "report, exception_add, exception_delete")
+                                              "report, exception_add, exception_delete, correction")
     target: list[str] = []
     fingerprint: str | None = None
     via: Literal["mcp", "ui"] | None = Field(None, description="mcp = made through this server")

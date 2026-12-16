@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, datetime
 
 from . import events
 
+logger = logging.getLogger(__name__)
 ITEMS = ("Insider trading", "Financial statement", "Dividend", "Stock price", "Company profile", "Ownership", "Other")
 MARKETS = ("IDX", "US", "SGX")
 DEFAULT_ITEM = {
@@ -68,8 +70,12 @@ def withdraw(db, event_id: int, restored: set, now: datetime) -> None:
 
 
 def for_finding(db, fp: str) -> list[dict]:
-    return db.table("guard_correction").select(COLS).contains("fingerprints", [fp]).order("id", desc=True) \
-        .execute().data or []
+    try:
+        return db.table("guard_correction").select(COLS).contains("fingerprints", [fp]).order("id", desc=True) \
+            .execute().data or []
+    except Exception:
+        logger.warning("guard_correction read failed", exc_info=True)
+        return []
 
 
 def update(db, actor: str, cid: int, fields: dict, today: date) -> dict:

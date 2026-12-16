@@ -52,11 +52,18 @@ def body(rows: list[dict], missing: list[int]) -> str:
     return "\n".join(lines)
 
 
-def _read(gh, p: str, ref: str) -> tuple[list | None, str | None]:
+def _read(gh, p: str, ref: str) -> list | None:
     found = gh.get(f"/repos/{REPO}/contents/{p}", ref=ref)
-    if not found:
-        return None, None
-    return json.loads(base64.b64decode(found["content"]).decode("utf-8")), found["sha"]
+    return json.loads(base64.b64decode(found["content"]).decode("utf-8")) if found else None
+
+
+def _commit(gh, base_sha: str, changes: dict[int, list], message: str) -> str:
+    tree = gh.get(f"/repos/{REPO}/git/commits/{base_sha}")["tree"]["sha"]
+    entries = [{"path": path(y), "mode": "100644", "type": "blob",
+                "content": json.dumps(data, indent=2, ensure_ascii=False) + "\n"} for y, data in changes.items()]
+    new_tree = gh.send("POST", f"/repos/{REPO}/git/trees", {"base_tree": tree, "tree": entries})["sha"]
+    return gh.send("POST", f"/repos/{REPO}/git/commits",
+                   {"message": message, "tree": new_tree, "parents": [base_sha]})["sha"]
 
 
 def publish(db, gh, now: datetime, dry_run: bool = False) -> str:
@@ -64,9 +71,9 @@ def publish(db, gh, now: datetime, dry_run: bool = False) -> str:
     rows = [corrections.to_row(c) for c in pending]
     base_sha = gh.get(f"/repos/{REPO}/git/ref/heads/{BASE}")["object"]["sha"]
     files = {y: _read(gh, path(y), base_sha) for y in sorted({int(r["TreatmentDate"][:4]) for r in rows})}
-    have = {r.get("Ref") for data, _ in files.values() for r in data or []}
+    have = {r.get("Ref") for data in files.values() for r in data or []}
     fresh = [r for r in rows if r["Ref"] not in have]
-    changes = plan({y: data for y, (data, _) in files.items()}, fresh)
+    changes = plan(files, fresh)
     missing = [y for y in changes if not gh.get(f"/repos/{REPO}/contents/{path(y, 'page.tsx')}", ref=base_sha)]
     open_prs = gh.get(f"/repos/{REPO}/pulls", head=f"{REPO.split('/')[0]}:{BRANCH}", base=BASE, state="open") or []
     pr = open_prs[0] if open_prs else None
@@ -79,15 +86,11 @@ def publish(db, gh, now: datetime, dry_run: bool = False) -> str:
             gh.send("PATCH", f"/repos/{REPO}/pulls/{pr['number']}", {"state": "closed"})
             db.table("guard_correction").update(unlink).eq("exported_ref", pr["html_url"]).execute()
         return "nothing new" + (f"; closed {pr['html_url']}" if pr else "")
+    sha = _commit(gh, base_sha, changes, f"{head} ({len(fresh)} rows)")
     if gh.get(f"/repos/{REPO}/git/ref/heads/{BRANCH}"):
-        gh.send("PATCH", f"/repos/{REPO}/git/refs/heads/{BRANCH}", {"sha": base_sha, "force": True})
+        gh.send("PATCH", f"/repos/{REPO}/git/refs/heads/{BRANCH}", {"sha": sha, "force": True})
     else:
-        gh.send("POST", f"/repos/{REPO}/git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": base_sha})
-    for year, data in changes.items():
-        content = base64.b64encode((json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")).decode()
-        sha = files[year][1]
-        gh.send("PUT", f"/repos/{REPO}/contents/{path(year)}",
-                {"message": f"Add {len(data) - len(files[year][0] or [])} treatment rows to {year}", "content": content, "branch": BRANCH, **({"sha": sha} if sha else {})})
+        gh.send("POST", f"/repos/{REPO}/git/refs", {"ref": f"refs/heads/{BRANCH}", "sha": sha})
     if pr:
         url = gh.send("PATCH", f"/repos/{REPO}/pulls/{pr['number']}", {"title": head, "body": text})["html_url"]
     else:
