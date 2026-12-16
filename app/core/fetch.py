@@ -55,6 +55,21 @@ ORDER_KEYS = {
     "idx_e020": ("symbol", "financial_year"),
     "idx_cost_of_revenue": ("id",),
     "sgx_reit_trade_mix": ("symbol", "financial_year", "category", "pct_basis", "basis_segment"),
+    "us_companies": ("symbol",),
+    "us_daily_data": ("symbol", "date"),
+    "us_financials_annual": ("symbol", "period_end"),
+    "us_financials_quarterly": ("symbol", "period_end"),
+    "us_segments_annual": ("symbol", "period_end"),
+    "us_segments_quarterly": ("symbol", "period_end"),
+    "us_debt_maturities_annual": ("symbol", "period_end"),
+    "us_debt_maturities_quarterly": ("symbol", "period_end"),
+    "us_buybacks_annual": ("symbol", "period_end"),
+    "us_buybacks_quarterly": ("symbol", "period_end"),
+    "us_institutional_holdings": ("symbol", "report_period", "holder_cik"),
+    "us_substantial_filings": ("symbol", "accession_number"),
+    "us_politician_trades": ("doc_id", "row_index"),
+    "us_macro_series_catalog": ("series_id",),
+    "us_macro_series": ("series_id", "date"),
 }
 
 

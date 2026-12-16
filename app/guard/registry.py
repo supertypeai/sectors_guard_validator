@@ -4,7 +4,7 @@ from . import lineage
 from .checks import CronHealth, Freshness, FreshVsSource
 from .core import Setting, Target
 from .github_actions import GitHubActions
-from .rules import completeness, filings, financials, market, sgx, stock_page, text, text_quality
+from .rules import completeness, filings, financials, market, sgx, stock_page, text, text_quality, us
 from .yahoo_splits import MissingSplit
 
 OWNER = "data-pipeline"
@@ -51,6 +51,42 @@ TARGETS = {t.name: t for t in (
            "Each raw source is consistent and the sources agree", weekdays=(0,)),
     Target("website_financials", 3, OWNER, (6,), financials.WEBSITE_RULES,
            "The stock page's historical_financials obey the FCF identity"),
+    # US targets run on the WIB clock: the US trading day lands overnight, Tuesday to Saturday.
+    # daily-prices lands 05:30 to 06:45 WIB, so prices are checked an hour after that
+    Target("us_prices", 1, OWNER, (8,), us.PRICE_RULES,
+           "US prices land for every company each trading day, without gaps, jumps or share-count flips",
+           weekdays=(1, 2, 3, 4, 5)),
+    Target("us_companies", 2, OWNER, (8,), us.COMPANY_RULES,
+           "The US company list is complete and every company has financials", weekdays=(0,)),
+    # After Dagu's macro run at 06:00 WIB, Tuesday to Saturday
+    Target("us_macro", 2, OWNER, (7,), us.MACRO_RULES,
+           "Every FRED series lands on its cadence, with sound change math and a whole yield curve",
+           weekdays=(1, 2, 3, 4, 5)),
+    # After Dagu's filings run at 09:00 WIB on Tuesday and Friday
+    Target("us_financials", 3, OWNER, (7,), us.FINANCIAL_RULES,
+           "US financials obey identities and signs, and every company keeps getting new periods",
+           weekdays=(2, 5)),
+    Target("us_segments", 3, OWNER, (7,), us.SEGMENT_RULES,
+           "US segment breakdowns sit on financials periods and add up to their totals",
+           weekdays=(2, 5)),
+    Target("us_debt_maturities", 3, OWNER, (7,), us.DEBT_RULES,
+           "US debt schedules fit the debt they spread out, and their notes add up",
+           weekdays=(2, 5)),
+    Target("us_buybacks", 3, OWNER, (7,), us.BUYBACK_RULES,
+           "US buybacks agree with the cash paid and the prices traded, and approvals never age",
+           weekdays=(2, 5)),
+    # Dagu's ownership run starts 07:15 WIB, Tuesday to Saturday, and
+    # rewrites each company with a new filing, so it gets well over an hour
+    Target("us_ownership", 2, OWNER, (9,), us.OWNERSHIP_RULES,
+           "Every 13D and 13G keeps its shape, and each holder has exactly one latest filing",
+           weekdays=(1, 2, 3, 4, 5)),
+    # After Dagu's House run at 06:30 WIB, Tuesday to Saturday
+    Target("us_trades", 2, OWNER, (8,), us.TRADE_RULES,
+           "House and executive trades keep their labels, point at our companies and keep coming",
+           weekdays=(1, 2, 3, 4, 5)),
+    # After Dagu's holdings run at 10:00 WIB on Wednesday
+    Target("us_holdings", 3, OWNER, (11,), us.HOLDING_CHECKS,
+           "Each 13F quarter lands whole and keeps staging's row rules", weekdays=(2,)),
 )}
 
 LEGACY_SETTINGS = {

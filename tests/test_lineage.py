@@ -28,4 +28,4 @@ def test_fix_in_names_the_table_a_check_is_about_and_the_sources_behind_a_view()
 def test_blind_spots_are_the_writers_with_no_github_cron():
     assert {b["repo"] for b in lineage.blind_spots()} == {
         "sectors_idx_daily_data", "broksum", "sectors_news", "sectors_sgx_short_sell", "singapore_reits_pipeline",
-        "sectors_news_endpoint"}
+        "sectors_news_endpoint", "sectors_us_pipeline"}
