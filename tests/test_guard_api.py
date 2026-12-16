@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from app.api import guard_router as gr
-from app.guard import views
+from app.guard import corrections, views
 from tests.fakes import FakeDB
 
 
@@ -21,6 +21,32 @@ def test_bulk_snooze_updates_once_and_logs_one_event(client, auth_header, monkey
     assert event["action"] == "snooze" and event["fingerprints"] == ["a", "b"] and event["target"] == "t"
     assert event["detail"]["prior"]["a"] == {"muted_until": None, "snooze_reason": None}
     assert event["detail"]["via"] == "ui"
+
+
+def test_resolve_with_correction_validates_first_then_records_it(client, auth_header, monkeypatch):
+    row = {"target": "filings", "check_name": "c", "message": "m", "state": "open", "ack_by": None}
+    db = FakeDB(rows={"guard_finding": [{**row, "fingerprint": "a"}], "guard_event": [{"id": 5}],
+                      "guard_correction": [{"id": 11}]})
+    monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
+    fix = {"item": "Insider trading", "particulars": "Duplicated filing", "pre_value": "2", "post_value": "1"}
+    body = {"actor": "ana", "action": "resolve", "fingerprints": ["a"]}
+    post = lambda **b: client.post("/api/guard/findings/bulk", json={**body, **b}, headers=auth_header)
+    assert post(correction={**fix, "source": "ftp://x"}).status_code == 422
+    assert post(action="ack", correction=fix).status_code == 422
+    assert not db.ops_for("guard_finding", "update")
+    r = post(correction=fix)
+    assert r.status_code == 200 and r.json()["correction_id"] == 11
+    [saved] = db.ops_for("guard_correction", "insert")
+    assert saved["fingerprints"] == ["a"] and saved["market"] == "IDX" and saved["event_id"] == 5
+    [event] = db.ops_for("guard_event", "insert")
+    assert event["detail"]["correction"] is True and "Duplicated filing" in event["summary"]
+
+
+def test_withdraw_skips_partly_undone_corrections():
+    db = FakeDB(rows={"guard_correction": [{"id": 1, "fingerprints": ["a"]}, {"id": 2, "fingerprints": ["a", "b"]}]})
+    corrections.withdraw(db, 5, {"a"}, datetime(2026, 12, 16, tzinfo=timezone.utc))
+    [update] = [ops for t, ops in db.calls if t == "guard_correction" and ops[0][0] == "update"]
+    assert ("eq", ("id", 1), {}) in update
 
 
 def test_inbox_threads_reports_into_boxes(client, auth_header, monkeypatch):

@@ -6,8 +6,8 @@ from datetime import datetime, timedelta
 
 from ..core.fingerprint import KEY_FIELDS, fingerprint
 from ..core.severity import FAIL, INFO, WARN
-from . import delivery, events, messages
-from .core import parse_ts
+from . import corrections, delivery, events, messages
+from .core import WIB, parse_ts
 from .lifecycle import ACTIVE, REPORTED
 from .registry import TARGETS
 
@@ -65,9 +65,14 @@ def _scope(rows: list[dict]) -> tuple:
     return next(iter(pairs)) if len(pairs) == 1 else (None, None)
 
 
-def act(db, actor: str, action: str, fingerprints: list[str], note: str, days: int, now: datetime) -> dict:
+def act(db, actor: str, action: str, fingerprints: list[str], note: str, days: int, now: datetime,
+        correction: dict | None = None) -> dict:
     if action not in ACTIONS:
         raise ValueError(f"action must be one of {list(ACTIONS)}")
+    if correction is not None:
+        if action != "resolve":
+            raise ValueError("a correction needs resolve")
+        correction = corrections.clean(correction, now.astimezone(WIB).date())
     fps = list(dict.fromkeys(fingerprints))
     if not 1 <= len(fps) <= 500:
         raise ValueError("between 1 and 500 fingerprints")
@@ -81,16 +86,22 @@ def act(db, actor: str, action: str, fingerprints: list[str], note: str, days: i
     skipped = [fp for fp in fps if fp not in eligible]
     if not rows:
         return {"updated": 0, "skipped": skipped, "event_id": None, "rows": []}
+    target, check = _scope(rows)
+    if correction is not None and target is None:
+        raise ValueError("a correction covers findings of one check; resolve them separately")
     changes = {r["fingerprint"]: _values(action, r, actor, note, days, now) for r in rows}
     updated = _apply(db, changes)
     prior = {r["fingerprint"]: {c: r.get(c) for c in changes[r["fingerprint"]]} for r in rows}
-    target, check = _scope(rows)
     what = f"{len(rows)} findings" if len(rows) > 1 else rows[0]["message"][:120]
-    extra = f"{days} days · {note}" if action == "snooze" else note
+    extra = f"{days} days · {note}" if action == "snooze" else correction["particulars"] if correction else note
     event_id = events.record(db, actor, action, target=target, check=check, fingerprints=list(changes),
                              summary=f"{what} · {extra}" if extra else what,
-                             detail={"prior": prior, **({"days": days} if action == "snooze" else {})})
-    return {"updated": len(updated), "skipped": skipped, "event_id": event_id, "rows": updated}
+                             detail={"prior": prior, **({"days": days} if action == "snooze" else {}),
+                                     **({"correction": True} if correction else {})})
+    out = {"updated": len(updated), "skipped": skipped, "event_id": event_id, "rows": updated}
+    if correction:
+        out["correction_id"] = corrections.record(db, actor, event_id, target, check, list(changes), correction)["id"]
+    return out
 
 
 def _still(action: str, r: dict, now: datetime) -> bool:
@@ -116,7 +127,8 @@ def undo(db, actor: str, event_id: int, now: datetime) -> dict:
         raise ValueError("already undone")
     fps = list(prior)
     touched = {fp for chunk in _chunks(fps)
-               for e in db.table("guard_event").select("fingerprints").gt("id", event_id).neq("action", "comment")
+               for e in db.table("guard_event").select("fingerprints").gt("id", event_id)
+               .not_.in_("action", ["comment", "correction"])
                .ov("fingerprints", chunk).execute().data or [] for fp in e["fingerprints"]}
     rows = [r for r in _rows(db, fps) if r["fingerprint"] not in touched and _still(ev["action"], r, now)]
     restore = {r["fingerprint"]: prior[r["fingerprint"]] for r in rows}
@@ -124,6 +136,8 @@ def undo(db, actor: str, event_id: int, now: datetime) -> dict:
     if not restore:
         return {"restored": 0, "skipped": skipped, "event_id": None}
     _apply(db, restore)
+    if ev["action"] == "resolve":
+        corrections.withdraw(db, event_id, set(restore), now)
     new_id = events.record(db, actor, "undo", target=ev.get("target"), check=ev.get("check_name"),
                            fingerprints=list(restore), summary=f"Undid {ev['action']} of {len(restore)} findings",
                            detail={"undoes": event_id, "action": ev["action"]})
