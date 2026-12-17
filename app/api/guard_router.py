@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from ..core.fetch import or_filter
 from ..database.connection import get_supabase_client
-from ..guard import actions, delivery, events, expected, layer2, lineage, views
+from ..guard import actions, corrections, delivery, events, expected, layer2, lineage, views
 from ..guard import github_actions as gha
 from ..guard.core import WIB, parse_ts
 from ..guard.lifecycle import ACTIVE
@@ -101,7 +101,9 @@ def manifest():
                for t in TARGETS.values()]
     legacy = [{"target": t, "check": c, "settings": _settings_view(store, t, c, spec)}
               for (t, c), spec in LEGACY_SETTINGS.items()]
-    return {"targets": targets, "legacy": legacy}
+    return {"targets": targets, "legacy": legacy,
+            "corrections": {"items": corrections.ITEMS, "markets": corrections.MARKETS,
+                            "default_item": corrections.DEFAULT_ITEM}}
 
 
 @guard_router.get("/overview")
@@ -153,7 +155,8 @@ def finding(fp: str):
         related = (db.table("guard_finding").select("fingerprint,target,check_name,severity,state,message,first_seen")
                    .contains("key", {"symbol": symbol}).in_("state", list(ACTIVE)).neq("fingerprint", fp)
                    .order("first_seen", desc=True).limit(20).execute().data or [])
-    return {"finding": views.sourced(f), "events": log, "related": related}
+    return {"finding": views.sourced(f), "events": log, "related": related,
+            "corrections": corrections.for_finding(db, fp)}
 
 
 class Bulk(BaseModel):
@@ -162,17 +165,23 @@ class Bulk(BaseModel):
     fingerprints: list[str]
     note: str = ""
     days: int = 7
+    correction: dict | None = None
 
 
 def _act(b: Bulk) -> dict:
     return _guarded(actions.act, get_supabase_client(), _need(b.actor, "actor"), b.action, b.fingerprints, b.note,
-                    b.days, _now())
+                    b.days, _now(), b.correction)
 
 
 @guard_router.post("/findings/bulk")
 def bulk(body: Bulk):
     out = _act(body)
-    return {"updated": out["updated"], "skipped": out["skipped"], "event_id": out["event_id"]}
+    return {k: out[k] for k in ("updated", "skipped", "event_id", "correction_id") if k in out}
+
+
+@guard_router.post("/corrections/{cid}")
+def edit_correction(cid: int, fields: dict):
+    return _guarded(corrections.update, get_supabase_client(), cid, fields, _now().astimezone(WIB).date())
 
 
 class Actor(BaseModel):

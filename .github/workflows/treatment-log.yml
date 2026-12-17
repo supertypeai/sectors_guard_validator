@@ -1,0 +1,39 @@
+name: Treatment log PR
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'  # Monday 09:00 WIB
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Print the PR without writing to GitHub or the database'
+        type: boolean
+        default: true
+
+concurrency:
+  group: treatment-log
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Open or refresh the PR
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          TREATMENT_GITHUB_TOKEN: ${{ secrets.TREATMENT_GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python -m app.guard treatment-pr $DRY_RUN
