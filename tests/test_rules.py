@@ -395,6 +395,11 @@ def test_sgx_half_not_stored_skips_halves_ending_before_listing():
     assert [p["date"] for p in sgx_periodic.find_missing_halves(rows, {"B.SI": "2025-09-25"})] == missing
 
 
+def test_sgx_half_not_stored_skips_halves_before_history_start():
+    rows = {"A.SI": [half("H2", "2023-06-30"), half("H2", "2024-06-30")]}
+    assert [p["date"] for p in sgx_periodic.find_missing_halves(rows)] == ["2023-12-31"]
+
+
 def test_sgx_periodic_annual_mismatch_alone_is_a_warning(monkeypatch):
     rows = [{**half("H1", "2026-06-30"), "financial_year": 2026, "source_url": "u",
              "balance_sheet": {"total_asset": 1.0, "total_equity": 1.0}, "cash_flow": {"net_cash_flow": 0.0}},
