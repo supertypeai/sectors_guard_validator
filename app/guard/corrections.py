@@ -4,6 +4,8 @@ import logging
 import re
 from datetime import date
 
+from ..core.fetch import or_filter
+
 logger = logging.getLogger(__name__)
 ITEMS = ("Insider trading", "Financial statement", "Dividend", "Stock price", "Company profile", "Ownership", "Other")
 MARKETS = ("IDX", "US", "SGX")
@@ -84,6 +86,23 @@ def update(db, cid: int, fields: dict, today: date) -> dict:
         return old
     saved = db.table("guard_correction").update(changed).eq("id", cid).execute().data
     return (saved or [{**old, **changed}])[0]
+
+
+def listing(db, mkt: str | None, visibility: str, text: str, limit: int, offset: int) -> dict:
+    query = db.table("guard_correction").select(COLS, count="exact")
+    if mkt:
+        query = query.eq("market", mkt)
+    if visibility != "all":
+        query = query.eq("public", visibility == "public")
+    if text:
+        query = or_filter(query, ",".join(f"{c}.ilike.*{text}*" for c in (*TEXT, "created_by")))
+    res = query.order("treatment_date", desc=True).order("id", desc=True).range(offset, offset + limit - 1).execute()
+    rows = res.data or []
+    fps = list({fp for r in rows for fp in r["fingerprints"][:1]})
+    found = {f["fingerprint"]: f for f in (db.table("guard_finding").select("fingerprint,target,check_name,message")
+                                           .in_("fingerprint", fps).execute().data or [] if fps else [])}
+    return {"corrections": [{**r, "finding": found.get(next(iter(r["fingerprints"]), None))} for r in rows],
+            "total": res.count or 0}
 
 
 def pending(db, mkt: str = "IDX") -> list[dict]:

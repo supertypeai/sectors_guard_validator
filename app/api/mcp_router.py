@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from ..config import settings
 from ..core.fingerprint import KEY_FIELDS
-from ..guard import events, views
+from ..guard import corrections, events, views
 from ..guard.actions import GENERAL
 from ..guard.layer2 import LABELS
 from . import guard_router as gr
@@ -30,7 +30,8 @@ triage_queue or guard_overview. Read before you act: get_finding shows notes, hi
 for the same symbol; query_source pulls the underlying rows a check read so you can verify a finding.
 
 Act: update_findings / update_findings_matching (ack, snooze with a reason, resolve, reopen). Every write returns an \
-event_id; undo_action reverts it if nothing changed since. Whenever you or the person you work with notice data that \
+event_id; undo_action reverts it if nothing changed since. When the data itself was fixed, resolve with a \
+correction (before, after, source) so it reaches the public treatment log; list_corrections shows them. Whenever you or the person you work with notice data that \
 looks wrong, offer to file it with report_issue (include the symbol, period and evidence); reports land in the team \
 inbox, which you can read and work with the inbox tool. \
 Leave context for whoever comes next with add_comment on the finding or target: what you checked, what you concluded, \
@@ -144,11 +145,42 @@ class Write(BaseModel):
     actor: str = Field(min_length=1, description="Name of the person you are acting for")
 
 
+class Correction(BaseModel):
+    item: Literal[corrections.ITEMS]
+    particulars: str = Field(min_length=1, max_length=300, description="What was wrong, e.g. 'Transaction duplicated'")
+    pre_value: str = Field(min_length=1, max_length=300, description="Value before the fix, as shown publicly")
+    post_value: str = Field(min_length=1, max_length=300, description="Value after the fix")
+    source: str | None = Field(None, description="http(s) link to the filing or page that shows the right value")
+    treatment_date: date | None = Field(None, description="Day the data was fixed; defaults to today")
+    public: bool = Field(True, description="Show it on the public treatment log on sectors.app")
+    market: Literal[corrections.MARKETS] | None = Field(None, description="Only for 'general' findings")
+
+
 class UpdateFindings(Write):
     action: Action
     fingerprints: list[str] = Field(min_length=1, max_length=500)
     note: str = Field("", description="Optional for ack/resolve; required reason for snooze")
     days: int = Field(7, ge=1, le=30, description="Snooze length")
+    correction: Correction | None = Field(
+        None, description="With resolve only, when the data itself was fixed: records it for the public treatment "
+                          "log. All fingerprints must be from one check. Never put people's names in it.")
+
+
+class CorrectionQuery(BaseModel):
+    market: Literal[corrections.MARKETS] | None = None
+    visibility: Literal["public", "hidden", "all"] = "all"
+    q: str = Field("", description="Matches item, particulars, values or who entered it")
+    limit: int = Field(25, ge=1, le=100)
+    offset: int = Field(0, ge=0)
+
+
+class CorrectionEdit(BaseModel):
+    id: int
+    public: bool | None = Field(None, description="false hides it from the public log")
+    particulars: str | None = None
+    pre_value: str | None = None
+    post_value: str | None = None
+    source: str | None = None
 
 
 class UpdateMatching(Write, Scope):
@@ -318,7 +350,16 @@ TOOLS = {t.name: t for t in (
          "Findings already in a state the action doesn't apply to are skipped and listed. Returns event_id for "
          "undo_action.", UpdateFindings,
          lambda a: gr.bulk(gr.Bulk(actor=a.actor, action=a.action, fingerprints=a.fingerprints, note=a.note,
-                                   days=a.days)), read_only=False),
+                                   days=a.days,
+                                   correction=a.correction and a.correction.model_dump(mode="json",
+                                                                                       exclude_none=True))),
+         read_only=False),
+    Tool("list_corrections", "Data corrections recorded when resolving findings, newest first, with the finding "
+         "each came from. Public IDX ones go into the weekly treatment-log PR for sectors.app.", CorrectionQuery,
+         lambda a: gr.correction_list(a.market, a.visibility, a.q, a.limit, a.offset)),
+    Tool("update_correction", "Hide or show a correction on the public treatment log, or fix its text. Hiding one "
+         "already merged into the log does not remove it there.", CorrectionEdit,
+         lambda a: gr.edit_correction(a.id, a.model_dump(exclude={"id"}, exclude_none=True)), read_only=False),
     Tool("update_findings_matching", "Apply an action to every finding matching filters (max 500). Two steps: call "
          "without expected_count to preview the count and a sample, then call again with expected_count set to "
          "that count to apply.", UpdateMatching, _matching, read_only=False),
