@@ -179,6 +179,14 @@ def bulk(body: Bulk):
     return {k: out[k] for k in ("updated", "skipped", "event_id", "correction_id") if k in out}
 
 
+@guard_router.get("/corrections")
+def correction_list(market: Literal["IDX", "US", "SGX"] | None = None,
+                    visibility: Literal["public", "hidden", "all"] = "all", q: str = "", limit: int = 50,
+                    offset: int = 0):
+    offset, limit = _page(limit, offset)
+    return corrections.listing(get_supabase_client(), market, visibility, views.clean(q), limit, offset)
+
+
 @guard_router.post("/corrections/{cid}")
 def edit_correction(cid: int, fields: dict):
     return _guarded(corrections.update, get_supabase_client(), cid, fields, _now().astimezone(WIB).date())

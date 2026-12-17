@@ -33,3 +33,21 @@ def test_mcp_handshake_tools_prompts_and_tracked_writes(client, auth_header, mon
     assert not call(args)["isError"]
     [event] = db.ops_for("guard_event", "insert")
     assert event["actor"] == "ana" and event["detail"]["via"] == "mcp"
+
+
+def test_mcp_resolves_with_a_correction_and_lists_them(client, auth_header, monkeypatch):
+    db = FakeDB(rows={"guard_finding": [{"fingerprint": "a", "target": "filings", "check_name": "c", "message": "m",
+                                         "state": "open"}],
+                      "guard_event": [{"id": 5}],
+                      "guard_correction": [{"id": 11, "fingerprints": ["a"], "item": "Insider trading"}]})
+    monkeypatch.setattr(gr, "get_supabase_client", lambda: db)
+    call = lambda name, args: rpc(client, auth_header, "tools/call", {"name": name, "arguments": args}).json()["result"]
+    fix = {"item": "Insider trading", "particulars": "Duplicated filing", "pre_value": "2", "post_value": "1",
+           "treatment_date": "2026-12-16"}
+    resolve = {"actor": "ana", "action": "resolve", "fingerprints": ["a"]}
+    assert call("update_findings", {**resolve, "correction": {**fix, "item": "Price"}})["isError"]
+    assert not call("update_findings", {**resolve, "correction": fix})["isError"]
+    [saved] = db.ops_for("guard_correction", "insert")
+    assert saved["particulars"] == "Duplicated filing" and saved["treatment_date"] == "2026-12-16"
+    listed = call("list_corrections", {"visibility": "public"})
+    assert not listed["isError"] and '"message": "m"' in listed["content"][0]["text"]
