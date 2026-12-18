@@ -91,6 +91,9 @@ JUMP_FIELDS = [
 
 TOP_SYMBOLS = 100
 
+# The backfill loaded halves from this period end on; earlier ones were never loaded
+HISTORY_START = "2023-06-30"
+
 # A half year is announced within about 3 months of its end, so a top issuer's
 # newest half should be no older than this
 MAX_LATEST_AGE_DAYS = 300
@@ -591,8 +594,8 @@ def find_missing_halves(
     #   - the company's first stored half is an H2, so the H1 of that same year
     #     is missing
     #   - a half missing between two stored halves of the same company
-    # Older history before the first stored half was never loaded, and a half
-    # ending before the listing date was never filed, neither is reported
+    # A half ending before HISTORY_START was never loaded, and one ending before
+    # the listing date was never filed, neither is reported
     problems = []
 
     for symbol, symbol_rows in rows_by_symbol.items():
@@ -634,7 +637,7 @@ def find_missing_halves(
 
     listed = listed or {}
 
-    return [p for p in problems if p["date"] >= listed.get(p["symbol"], "")]
+    return [p for p in problems if p["date"] >= max(HISTORY_START, listed.get(p["symbol"], ""))]
 
 
 def find_missing_top_symbols(
