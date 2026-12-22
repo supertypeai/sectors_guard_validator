@@ -278,6 +278,34 @@ def implied_shares_flip(data, ctx, settings):
             break
 
 
+def share_count_step(data, ctx, settings):
+    """
+    The share count behind market cap moves a little with each filing. A
+    larger step for good is a merger, or a count read from another class or
+    before a split, and every ratio on market cap moves with it. A step that
+    comes back is the flip rule's finding.
+    """
+    oldest = (ctx.today - timedelta(days=settings["report_days"])).isoformat()
+    active = active_symbols(data["companies"])
+
+    for symbol, rows in sorted(group(data["prices"]).items()):
+        if symbol not in active:
+            continue
+
+        shares = implied_shares(rows)
+
+        for (_, before), (shares_day, count) in zip(shares, shares[1:]):
+            change = count / before - 1
+
+            if shares_day >= oldest and abs(change) > settings["tolerance"]:
+                yield hit(
+                    f"{symbol}: market_cap / close moved {change:+.1%} on {shares_day}, "
+                    f"from {before:,.0f} to {count:,.0f} shares",
+                    symbol=symbol,
+                    date=shares_day,
+                )
+
+
 PRICE_RULES = (
     Rule("freshness", {"prices": RECENT_PRICES}, freshness, FAIL),
     Rule(
@@ -325,5 +353,17 @@ PRICE_RULES = (
             "max_ratio": Setting(1.4, 1.05, 10.0),
             "revert_tolerance": Setting(0.05, 0.0, 0.5),
         },
+    ),
+    Rule(
+        "share_count_step",
+        {"prices": PRICE_WINDOW, "companies": COMPANIES},
+        share_count_step,
+        WARN,
+        {
+            "tolerance": Setting(0.05, 0.001, 10.0),
+            # The weekly sweep reads further back, where a step is history
+            "report_days": Setting(45, 1, 400),
+        },
+        tables=("us_daily_data",),
     ),
 )

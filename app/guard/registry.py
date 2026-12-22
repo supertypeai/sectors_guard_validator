@@ -58,14 +58,36 @@ TARGETS = {t.name: t for t in (
            weekdays=(1, 2, 3, 4, 5)),
     Target("us_companies", 2, OWNER, (8,), us.COMPANY_RULES,
            "The US company list is complete and every company has financials", weekdays=(0,)),
+    # The views refresh at 07:30 WIB, Tuesday to Saturday. The filings run
+    # changes the financials from 09:00 WIB on Tuesday and Friday, and the
+    # views follow at 13:00, so both are read before it starts
+    Target(
+        "us_metrics",
+        2,
+        OWNER,
+        (8,),
+        us.METRIC_RULES,
+        "US metrics are refreshed, complete and match the financials they are worked out from",
+        weekdays=(1, 2, 3, 4, 5),
+    ),
     # After Dagu's macro run at 06:00 WIB, Tuesday to Saturday
     Target("us_macro", 2, OWNER, (7,), us.MACRO_RULES,
            "Every FRED series lands on its cadence, with sound change math and a whole yield curve",
            weekdays=(1, 2, 3, 4, 5)),
     # After Dagu's filings run at 09:00 WIB on Tuesday and Friday
-    Target("us_financials", 3, OWNER, (7,), us.FINANCIAL_RULES,
-           "US financials obey identities and signs, and every company keeps getting new periods",
-           weekdays=(2, 5)),
+    Target(
+        "us_financials",
+        3,
+        OWNER,
+        (7,),
+        (
+            *us.FINANCIAL_RULES,
+            *us.FINANCIAL_HISTORY_RULES,
+            *us.FINANCIAL_AGREEMENT_RULES,
+        ),
+        "US financials add up, fit each company's own history and keep getting new periods",
+        weekdays=(2, 5),
+    ),
     Target("us_segments", 3, OWNER, (7,), us.SEGMENT_RULES,
            "US segment breakdowns sit on financials periods and add up to their totals",
            weekdays=(2, 5)),

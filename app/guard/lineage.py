@@ -89,6 +89,10 @@ WRITERS: dict[str, tuple[Writer, ...]] = {
     "us_substantial_filings": (Writer(US_PIPELINE, ("ownership",), DAGU),),
     "us_politician_trades": (Writer(US_PIPELINE, ("house-trades", "executive-trades"), DAGU),),
     **{t: (Writer(US_PIPELINE, ("macro",), DAGU),) for t in ("us_macro_series_catalog", "us_macro_series")},
+    **{
+        table: (Writer(US_PIPELINE, runs_on=VIEW),)
+        for table in ("us_metrics_annual", "us_metrics_quarterly", "us_metrics_daily")
+    },
     "rpc_functions": (Writer(BACKEND, runs_on=FUNCTION),),
     **{t: (Writer("", runs_on=MANUAL),) for t in ("idx_manual_input", "sgx_manual_input")},
 }
@@ -99,6 +103,9 @@ UPSTREAM = {
     "idx_combine_financials_annual": ("idx_financials_annual", "idx_financial_sheets_annual", "idx_manual_input"),
     "idx_combine_financials_quarterly": ("idx_financials_quarterly", "idx_financial_sheets_quarterly",
                                          "idx_manual_input"),
+    "us_metrics_annual": ("us_financials_annual",),
+    "us_metrics_quarterly": ("us_financials_quarterly",),
+    "us_metrics_daily": ("us_daily_data", "us_financials_quarterly"),
 }
 
 ALIASES = {

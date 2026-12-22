@@ -49,10 +49,12 @@ def skip_setting(symbols: tuple = (), description: str = "") -> Setting:
     )
 
 
-def period_label(row: dict) -> str:
-    period = row.get("fiscal_period") or "FY"
+def fiscal_label(row: dict) -> str:
+    return f"{row.get('fiscal_period') or 'FY'} {row.get('fiscal_year')}"
 
-    return f"{row['symbol']} {period} {row.get('fiscal_year')} ({row['period_end']})"
+
+def period_label(row: dict) -> str:
+    return f"{row['symbol']} {fiscal_label(row)} ({row['period_end']})"
 
 
 def period_key(row: dict) -> tuple:

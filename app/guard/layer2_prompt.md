@@ -29,9 +29,11 @@ An entry with `count` stands for that many findings with the same check and the 
 
 ### US tables (`us_*`, targets `us_*`)
 
-- US financials, segments, debt maturities and buybacks are read from SEC filings (XBRL) only, so the source merging above does not apply. Financials, segments and buybacks are point-in-time: each row holds the figures as first filed, not as later restated.
+- US financials, segments, debt maturities and buybacks are read from SEC filings (XBRL) only, so the source merging above does not apply. Financials and segments hold the latest restated value of each figure, so a year can be restated while its quarters keep the old basis. Buybacks are point-in-time: each row holds the figures as first filed.
 - Share counts and `us_daily_data` closes are on today's split basis, and closes are also adjusted for spin-offs. A per-share value that disagrees with an old filing across a split is not an error.
 - US prices are decimals in USD.
+- `us_metrics_*` are views worked out from the financials and the daily prices, so a wrong metric is fixed in the table it comes from, unless `recalculate` or `recalculate_daily` says the view itself differs.
+- A merger, a write-down, a large new loan or a spin-off is a real cause for `company_limit_newest`, `equity_roll` and `share_count_step`. Look for one before calling the figure wrong.
 - `long_term_debt` includes its current portion.
 - A buyback amount below the cash flow's share repurchases is expected: an accelerated buyback is paid up front with its shares delivered later, and a quarter's trades settle across its end.
 - 13F holdings keep positions worth $1M or more only.
